@@ -148,6 +148,56 @@ function insertEntry(lines: string[], entry: PendingEntry): void {
   lines.splice(at, total - at, entry.line, "")
 }
 
+const INDEX_SUBSECTION = "기타"
+const SUMMARY_MAX_CHARS = 90
+
+function frontmatterField(content: string, key: string): string | null {
+  const fm = content.match(/^---\n([\s\S]*?)\n---/)
+  if (!fm) return null
+  const line = fm[1].split("\n").find((l) => l.startsWith(`${key}:`))
+  if (!line) return null
+  return line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") || null
+}
+
+function firstSentence(content: string): string {
+  const body = content.replace(/^---\n[\s\S]*?\n---\n?/, "")
+  for (const raw of body.split("\n")) {
+    const line = raw.trim()
+    if (!line || line.startsWith("#") || line.startsWith("|") || line.startsWith(">") || line === "---") continue
+    const plain = line.replace(/^[-*]\s+/, "").replace(/\[\[([^\]|]+)(\|[^\]]*)?\]\]/g, "$1")
+    const end = plain.search(/[.!?。](\s|$)/)
+    const sentence = end >= 0 ? plain.slice(0, end + 1) : plain
+    return sentence.length > SUMMARY_MAX_CHARS ? `${sentence.slice(0, SUMMARY_MAX_CHARS)}…` : sentence
+  }
+  return ""
+}
+
+/**
+ * Build index entries for pages written by one ingest, instead of asking
+ * the model for them (models tended to copy the whole existing index into
+ * their index block and run out of output tokens). Source summaries and
+ * aggregate pages are not indexed. Entities go under `## Entities`, all
+ * other page types under `## Concepts`, each in a `### 기타` subsection.
+ */
+export function buildIndexEntriesFromPages(pages: { path: string; content: string }[]): string {
+  const groups = new Map<string, string[]>()
+  for (const { path, content } of pages) {
+    if (!path.startsWith("wiki/") || path.startsWith("wiki/sources/")) continue
+    if (/\/(index|log|overview)\.md$/.test(path)) continue
+    const slug = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "")
+    if (!slug) continue
+    const type = frontmatterField(content, "type")
+    const section = type === "entity" || path.startsWith("wiki/entities/") ? "Entities" : "Concepts"
+    const summary = firstSentence(content) || frontmatterField(content, "title") || slug
+    const list = groups.get(section) ?? []
+    list.push(`- [[${slug}]] — ${summary}`)
+    groups.set(section, list)
+  }
+  return [...groups.entries()]
+    .map(([section, lines]) => [`## ${section}`, `### ${INDEX_SUBSECTION}`, ...lines].join("\n"))
+    .join("\n\n")
+}
+
 export function mergeIndexEntries(existing: string, incoming: string): IndexMergeResult {
   if (!existing.trim()) {
     return { content: incoming, added: parseIncoming(incoming).map((e) => e.line) }

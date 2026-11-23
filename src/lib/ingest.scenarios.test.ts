@@ -391,7 +391,7 @@ it("does not cache a partial ingest when aggregate repair is truncated", async (
   pendingResponses = [
     "A complete analysis.",
     "---FILE: wiki/sources/rope-paper.md---\n---\ntype: source\ntitle: RoPE\nsources: [rope-paper.md]\n---\n# RoPE\nA complete source summary.\n---END FILE---",
-    "---FILE: wiki/index.md---\n# Index\nAn interrupted entry",
+    "---FILE: wiki/log.md---\n## [2026-11-20] ingest | RoPE\nAn interrupted entry",
   ]
   await expect(autoIngest(
     ctx.tmp.path,
@@ -401,7 +401,7 @@ it("does not cache a partial ingest when aggregate repair is truncated", async (
   expect(await fileExists(`${ctx.tmp.path}/.llm-wiki/ingest-cache.json`)).toBe(false)
 })
 
-it("merges index entries into the existing index and leaves overview untouched", async () => {
+it("writes index entries from generated pages, ignores the model index block, and leaves overview untouched", async () => {
   ctx = { tmp: await createTempProject("ingest-index-merge") }
   const projectPath = ctx.tmp.path
   const existingIndex = [
@@ -454,11 +454,25 @@ it("merges index entries into the existing index and leaves overview untouched",
       "# Source: door.md",
       "---END FILE---",
       "",
+      "---FILE: wiki/concepts/포켓-도어.md---",
+      "---",
+      "type: concept",
+      "title: 포켓 도어",
+      "sources: [door.md]",
+      "tags: []",
+      "related: []",
+      "---",
+      "",
+      "# 포켓 도어",
+      "",
+      "포켓 도어는 벽 속으로 들어가는 문이다. 공간을 아낀다.",
+      "---END FILE---",
+      "",
       "---FILE: wiki/index.md---",
       "## Concepts",
       "### 도어",
-      "- [[포켓-도어]] — 새 항목",
-      "- [[슬라이딩-도어]] — 중복이라 무시",
+      "- [[슬라이딩-도어]] — 모델이 베낀 기존 항목",
+      "- [[엉뚱한-항목]] — 모델 목차 블록은 무시돼야 함",
       "---END FILE---",
       "",
       "---FILE: wiki/log.md---",
@@ -477,9 +491,10 @@ it("merges index entries into the existing index and leaves overview untouched",
 
   const index = await readFileRaw(`${projectPath}/wiki/index.md`)
   expect(index).toContain("- [[슬라이딩-도어]] — 기존 항목")
-  expect(index).toContain("- [[포켓-도어]] — 새 항목")
-  expect(index).not.toContain("중복이라 무시")
-  expect(index.indexOf("[[포켓-도어]]")).toBeGreaterThan(index.indexOf("[[슬라이딩-도어]]"))
+  expect(index).toContain("- [[포켓-도어]] — 포켓 도어는 벽 속으로 들어가는 문이다.")
+  expect(index).not.toContain("모델이 베낀")
+  expect(index).not.toContain("엉뚱한-항목")
+  expect(index).not.toContain("[[door]]")
   expect(await readFileRaw(`${projectPath}/wiki/overview.md`)).toBe(existingOverview)
   expect(pendingResponses).toHaveLength(0)
 })
@@ -497,4 +512,29 @@ it("gives the analysis stage enough output budget for a Korean analysis", async 
   ).catch(() => undefined)
   const analysisOverrides = mocked.mock.calls[0]?.[4] as { max_tokens?: number } | undefined
   expect(analysisOverrides?.max_tokens).toBe(16_384)
+})
+
+it("saves the raw generation when the model stops on MAX_TOKENS", async () => {
+  const { streamChat } = await import("./llm-client")
+  const mocked = vi.mocked(streamChat)
+  ctx = await setup(ingestScenarios[0])
+  mocked.mockImplementationOnce(async (_cfg, _msgs, cb) => {
+    cb.onToken("analysis")
+    cb.onDone()
+  })
+  mocked.mockImplementationOnce(async (_cfg, _msgs, cb) => {
+    cb.onToken("---FILE: wiki/concepts/loop.md---\n반복 반복 반복")
+    cb.onError(new Error("Gemini response incomplete: finishReason=MAX_TOKENS."))
+  })
+  await expect(autoIngest(
+    ctx.tmp.path,
+    path.join(ctx.tmp.path, ingestScenarios[0].source.path),
+    useWikiStore.getState().llmConfig,
+  )).rejects.toThrow(/MAX_TOKENS/)
+  const debugDir = `${ctx.tmp.path}/.llm-wiki/ingest-debug`
+  const dumps = await fs.readdir(debugDir)
+  expect(dumps).toHaveLength(1)
+  const dump = await readFileRaw(`${debugDir}/${dumps[0]}`)
+  expect(dump).toContain("반복 반복 반복")
+  expect(dump).toContain("finishReason=MAX_TOKENS")
 })

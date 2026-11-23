@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { mergeIndexEntries } from "./index-merge"
+import { buildIndexEntriesFromPages, mergeIndexEntries } from "./index-merge"
 
 const EXISTING = [
   "---",
@@ -105,5 +105,34 @@ describe("mergeIndexEntries", () => {
   it("does not add the same new entry twice within one response", () => {
     const incoming = ["### 도어 자재", "- [[포켓-도어]] — a", "- [[포켓-도어]] — b"].join("\n")
     expect(mergeIndexEntries(EXISTING, incoming).added).toHaveLength(1)
+  })
+})
+
+describe("buildIndexEntriesFromPages", () => {
+  const concept = [
+    "---",
+    "type: concept",
+    "title: 폴딩문",
+    "---",
+    "# 폴딩문",
+    "",
+    "폴딩문은 여러 개의 문짝이 접히면서 열리는 도어다. 공간을 넓게 쓴다.",
+  ].join("\n")
+  const entity = ["---", "type: entity", 'title: "영림도어"', "---", "# 영림도어", "", "도어 제조사."].join("\n")
+  const source = ["---", "type: source", "title: s", "---", "# s", "", "요약"].join("\n")
+
+  it("builds entries from page title and first body sentence, grouped by page type", () => {
+    const text = buildIndexEntriesFromPages([
+      { path: "wiki/concepts/폴딩문.md", content: concept },
+      { path: "wiki/entities/영림도어.md", content: entity },
+      { path: "wiki/sources/s.md", content: source },
+    ])
+    expect(text).toContain("## Concepts\n### 기타\n- [[폴딩문]] — 폴딩문은 여러 개의 문짝이 접히면서 열리는 도어다.")
+    expect(text).toContain("## Entities\n### 기타\n- [[영림도어]] — 도어 제조사.")
+    expect(text).not.toContain("[[s]]")
+  })
+
+  it("returns an empty string when there are no indexable pages", () => {
+    expect(buildIndexEntriesFromPages([{ path: "wiki/log.md", content: "x" }])).toBe("")
   })
 })

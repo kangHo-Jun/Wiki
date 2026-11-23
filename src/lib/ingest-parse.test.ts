@@ -112,13 +112,17 @@ describe("source summary media refs", () => {
 describe("aggregate repair targeting", () => {
   it("requests missing aggregate pages and aggregate pages dropped by truncation warnings", () => {
     expect(aggregatePathsNeedingRepair(
+      [],
+      ['FILE block "wiki/log.md" was not closed before end of stream — likely truncation.'],
+    )).toEqual(["wiki/log.md"])
+
+    expect(aggregatePathsNeedingRepair(["wiki/log.md"], [])).toEqual([])
+  })
+
+  it("never asks the model to regenerate index.md (the app writes index entries itself)", () => {
+    expect(aggregatePathsNeedingRepair(
       ["wiki/log.md"],
       ['FILE block "wiki/index.md" was not closed before end of stream — likely truncation.'],
-    )).toEqual(["wiki/index.md"])
-
-    expect(aggregatePathsNeedingRepair(
-      ["wiki/index.md", "wiki/log.md"],
-      [],
     )).toEqual([])
   })
 
@@ -630,5 +634,35 @@ describe("rewriteIngestPathFromTitleForTargetLanguage", () => {
     expect(
       rewriteIngestPathFromTitleForTargetLanguage("wiki/index.md", content, "Chinese"),
     ).toBe("wiki/index.md")
+  })
+})
+
+describe("parseFileBlocks bare '---' closer", () => {
+  it("accepts '---' as a closer when the next FILE opener follows", () => {
+    const text = [
+      "---FILE: wiki/concepts/a.md---",
+      "---",
+      "type: concept",
+      "title: A",
+      "---",
+      "# A",
+      "body A",
+      "---",
+      "---FILE: wiki/log.md---",
+      "## [2026-11-20] ingest | A",
+      "---",
+    ].join("\n")
+    const { blocks, warnings } = parseFileBlocks(text)
+    expect(warnings.filter((w) => w.includes("was not closed"))).toEqual([])
+    expect(blocks.map((b) => b.path)).toEqual(["wiki/concepts/a.md", "wiki/log.md"])
+    expect(blocks[0].content.trimEnd().endsWith("body A")).toBe(true)
+    expect(blocks[0].content).toContain("title: A\n---")
+    expect(blocks[1].content.trim()).toBe("## [2026-11-20] ingest | A")
+  })
+
+  it("does not mistake a frontmatter closing '---' for a block closer", () => {
+    const text = ["---FILE: wiki/concepts/a.md---", "---", "type: concept", "---"].join("\n")
+    const { warnings } = parseFileBlocks(text)
+    expect(warnings.some((w) => w.includes("was not closed"))).toBe(true)
   })
 })
