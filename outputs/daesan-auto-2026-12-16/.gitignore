@@ -1,0 +1,4 @@
+inbox/*
+model
+*.sqlite*
+__pycache__/

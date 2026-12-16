@@ -1,0 +1,22 @@
+test_calc (test_auto.Tests) ... ok
+test_changed_file (test_auto.Tests) ... ok
+test_clone (test_auto.Tests) ... ok
+test_injected (test_auto.Tests) ... ok
+test_model_failure (test_auto.Tests) ... daesan3833_223326358988 오류 RuntimeError
+daesan3833_223326358988 보류
+ok
+test_replay (test_auto.Tests) ... ok
+test_same_input (test_auto.Tests) ... ok
+test_arrival (test_final.Final) ... daesan3833_222905594293 보강 검토
+daesan3833_222905594293 변경 거부
+ok
+test_attack (test_final.Final) ... daesan3833_222905594293 오류 ValueError
+ok
+test_header (test_final.Final) ... ok
+test_replay (test_final.Final) ... ok
+test_semantics (test_final.Final) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.886s
+
+OK

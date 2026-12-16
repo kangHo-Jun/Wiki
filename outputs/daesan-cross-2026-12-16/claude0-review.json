@@ -1,0 +1,121 @@
+{
+ "start": 1797421672.3711271,
+ "hash": "0e52f3763ecab1013180296713a257c4a35ca0cd57d9aa1b80ccbba38e630016",
+ "end": 1797421692.9972322,
+ "code": 0,
+ "usage": {
+  "input_tokens": 2,
+  "cache_creation_input_tokens": 25375,
+  "cache_read_input_tokens": 649,
+  "output_tokens": 1953,
+  "output_tokens_details": {
+   "thinking_tokens": 1405
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25375,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 1953,
+    "cache_read_input_tokens": 649,
+    "cache_creation_input_tokens": 25375,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 25375
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "models": {
+  "claude-opus-5-5": {
+   "inputTokens": 2,
+   "outputTokens": 1953,
+   "cacheReadInputTokens": 649,
+   "cacheCreationInputTokens": 25375,
+   "webSearchRequests": 0,
+   "costUSD": 0.24219780000000002,
+   "contextWindow": 1000000,
+   "maxOutputTokens": 128000,
+   "thinkingTokens": 1405,
+   "cacheCreationEphemeral5mInputTokens": 0,
+   "cacheCreationEphemeral1hInputTokens": 25375,
+   "canonicalModel": "claude-opus-5-5",
+   "provider": "firstParty",
+   "costBasis": "list"
+  }
+ },
+ "usd": 0.24219780000000002,
+ "data": [
+  {
+   "id": 1,
+   "keep": true,
+   "score": 8,
+   "why": "창고 이격·상차 밀착 대비 근거 명확, 하차검수 행동 신규"
+  },
+  {
+   "id": 2,
+   "keep": false,
+   "score": 6,
+   "why": "조명별 엠보 입체감 차이는 자명하고 대산은 엠보만 취급"
+  },
+  {
+   "id": 3,
+   "keep": false,
+   "score": 6,
+   "why": "반복 체결 내용은 원문에 없고 PB 체결 약점은 통념 수준"
+  },
+  {
+   "id": 4,
+   "keep": false,
+   "score": 5,
+   "why": "연속 배치 옹이 반복은 원문 근거가 약하고 일반 미감론"
+  },
+  {
+   "id": 5,
+   "keep": false,
+   "score": 5,
+   "why": "집성목 변형이 적다는 원문 주장의 재진술로 의외성 부족"
+  },
+  {
+   "id": 6,
+   "keep": false,
+   "score": 7,
+   "why": "원문이 이미 용도 확인을 당부해 행동의 새로움이 부족"
+  },
+  {
+   "id": 7,
+   "keep": true,
+   "score": 8,
+   "why": "YA 규격 다양성과 TA 대패질 근거, 실측 회신 발주 유효"
+  },
+  {
+   "id": 8,
+   "keep": true,
+   "score": 9,
+   "why": "485mm·6인치 표기 모순 실재, 홈 도면 대조 행동 유용"
+  },
+  {
+   "id": 9,
+   "keep": true,
+   "score": 8,
+   "why": "중량 상판 권고를 기존 다리 재사용 맥락에서 반박 가능"
+  },
+  {
+   "id": 10,
+   "keep": true,
+   "score": 8,
+   "why": "결방향 말림 근거 명확, 재단 방향 표기·시편 검수 실용"
+  }
+ ]
+}

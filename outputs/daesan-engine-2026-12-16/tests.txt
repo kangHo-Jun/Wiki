@@ -1,0 +1,20 @@
+mine 6 OK
+mine 6 OK
+audit 6 OK
+audit 6 OK
+scan 6 OK
+scan 6 OK
+notes RuntimeError
+notes RuntimeError
+PASS exact replay + offline Claude
+notes ValueError shape
+notes ValueError shape
+PASS unauthorized fields blocked
+notes 6 OK
+notes 6 OK
+PASS 12 old objection fixtures, no mutation, repeat no calls
+mine RuntimeError
+mine RuntimeError
+PASS incremental real price controls x2 despite model outage
+PASS duplicate body, changed digest, forged file, symlink, invented citation and link
+PASS duplicate pair excludes both, retains cards

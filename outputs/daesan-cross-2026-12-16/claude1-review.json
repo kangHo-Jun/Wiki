@@ -1,0 +1,121 @@
+{
+ "start": 1797421670.864985,
+ "hash": "921108a424cddb60227fd4ac792889e0ba89c079d55bdf5ba3422fcf9c19d918",
+ "end": 1797421694.4200299,
+ "code": 0,
+ "usage": {
+  "input_tokens": 2,
+  "cache_creation_input_tokens": 25435,
+  "cache_read_input_tokens": 649,
+  "output_tokens": 2121,
+  "output_tokens_details": {
+   "thinking_tokens": 1603
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 25435,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2121,
+    "cache_read_input_tokens": 649,
+    "cache_creation_input_tokens": 25435,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 25435
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "models": {
+  "claude-opus-5-5": {
+   "inputTokens": 2,
+   "outputTokens": 2121,
+   "cacheReadInputTokens": 649,
+   "cacheCreationInputTokens": 25435,
+   "webSearchRequests": 0,
+   "costUSD": 0.2460378,
+   "contextWindow": 1000000,
+   "maxOutputTokens": 128000,
+   "thinkingTokens": 1603,
+   "cacheCreationEphemeral5mInputTokens": 0,
+   "cacheCreationEphemeral1hInputTokens": 25435,
+   "canonicalModel": "claude-opus-5-5",
+   "provider": "firstParty",
+   "costBasis": "list"
+  }
+ },
+ "usd": 0.2460378,
+ "data": [
+  {
+   "id": 11,
+   "keep": false,
+   "score": 7,
+   "why": "외부용 명시는 당연한 조치라 의외성·새 행동 부족"
+  },
+  {
+   "id": 12,
+   "keep": false,
+   "score": 5,
+   "why": "악기 울림을 문 닫힘 소리로 비약, 실무 효용 낮음"
+  },
+  {
+   "id": 13,
+   "keep": true,
+   "score": 8,
+   "why": "HPL만 지정 시 홈 가공부 심재 밀도 누락 위험 지적"
+  },
+  {
+   "id": 14,
+   "keep": true,
+   "score": 8,
+   "why": "배관 고정 상세가 차음 인정 성능을 깎는 현장 변수"
+  },
+  {
+   "id": 15,
+   "keep": false,
+   "score": 6,
+   "why": "인접 견본 승인은 통상 관행이라 새 행동이 아님"
+  },
+  {
+   "id": 16,
+   "keep": false,
+   "score": 7,
+   "why": "표면재별 접착 차이는 자명해 의외성 부족"
+  },
+  {
+   "id": 17,
+   "keep": false,
+   "score": 7,
+   "why": "측광 이음부 노출은 일반 상식, 뒤집은 면 대조 모호"
+  },
+  {
+   "id": 18,
+   "keep": false,
+   "score": 7,
+   "why": "무코팅 단면 흡수는 자명해 사실상 기각 불가"
+  },
+  {
+   "id": 19,
+   "keep": true,
+   "score": 8,
+   "why": "띠판 재단 방향 누락은 발주 단계 실수로 실효성 큼"
+  },
+  {
+   "id": 20,
+   "keep": false,
+   "score": 6,
+   "why": "루바 곡선 불가라는 원문 내용을 거의 재진술"
+  }
+ ]
+}
