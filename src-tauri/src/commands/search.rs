@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use walkdir::WalkDir;
+mod index;
 
 use crate::commands::vectorstore;
 use crate::panic_guard::run_guarded_async;
@@ -13,14 +14,8 @@ const DEFAULT_RESULTS: usize = 20;
 const MAX_RESULTS: usize = 50;
 const RRF_K: f64 = 60.0;
 const FILENAME_EXACT_BONUS: f64 = 200.0;
-const PHRASE_IN_TITLE_BONUS: f64 = 50.0;
-const PHRASE_IN_CONTENT_PER_OCC: f64 = 20.0;
-const MAX_PHRASE_OCC_COUNTED: usize = 10;
-const TITLE_TOKEN_WEIGHT: f64 = 5.0;
-const CONTENT_TOKEN_WEIGHT: f64 = 1.0;
 const SNIPPET_CONTEXT: usize = 80;
 const SEARCH_EMBEDDING_TIMEOUT_SECS: u64 = 8;
-const MAX_SEARCH_FILES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,103 +133,29 @@ pub async fn search_project_inner(
         return Err("query is required".to_string());
     }
     let limit = top_k.clamp(1, MAX_RESULTS);
-    let tokens = tokenize_query(&query);
-    let effective_tokens = if tokens.is_empty() {
-        vec![query.trim().to_lowercase()]
-    } else {
-        tokens
+    let mut vectors = match query_embedding.filter(|v| !v.is_empty()) {
+        Some(embedding) => search_by_embedding(&project_path, embedding, limit.max(10))
+            .await
+            .unwrap_or_else(|_| {
+                eprintln!("[Search] vector search failed; using keyword results");
+                vec![]
+            }),
+        None => vec![],
     };
-    let query_phrase = trim_query_punctuation(&query.to_lowercase());
-    let mut results = Vec::new();
-    let mut page_paths_by_stem = BTreeMap::new();
-
-    let wiki_root = Path::new(&project_path).join("wiki");
-    if wiki_root.exists() {
-        let mut searched_files = 0usize;
-        for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || entry.path().extension().and_then(|s| s.to_str()) != Some("md")
-            {
-                continue;
-            }
-            searched_files += 1;
-            if searched_files > MAX_SEARCH_FILES {
-                eprintln!(
-                    "[Search] stopped scanning wiki after {MAX_SEARCH_FILES} markdown files in {project_path}"
-                );
-                break;
-            }
-            let content = match fs::read_to_string(entry.path()) {
-                Ok(content) => content,
-                Err(_) => continue,
-            };
-            if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                let previous = page_paths_by_stem.insert(
-                    stem.to_string(),
-                    relative_to_project(&project_path, entry.path()),
-                );
-                if let Some(previous) = previous {
-                    eprintln!(
-                        "[Search] duplicate wiki page stem '{stem}': '{previous}' and '{}' share one vector page_id",
-                        relative_to_project(&project_path, entry.path())
-                    );
-                }
-            }
-            if let Some(hit) = score_file(
-                &project_path,
-                entry.path(),
-                &content,
-                &effective_tokens,
-                &query_phrase,
-                &query,
-                include_content,
-            ) {
-                results.push(hit);
-            }
-        }
-    }
-
-    let mut token_sorted = (0..results.len()).collect::<Vec<_>>();
-    token_sorted.sort_by(|a, b| {
-        results[*b]
-            .score
-            .partial_cmp(&results[*a].score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| results[*a].path.cmp(&results[*b].path))
-    });
-    let mut token_rank = BTreeMap::new();
-    for (idx, result_idx) in token_sorted.iter().enumerate() {
-        let result = &results[*result_idx];
-        token_rank.insert(normalize_path(&result.path), idx + 1);
-    }
-
-    let mut vector_rank: BTreeMap<String, usize> = BTreeMap::new();
-    let mut vector_score: BTreeMap<String, f32> = BTreeMap::new();
-    let mut vector_hits = 0;
-    if let Some(embedding) = query_embedding {
-        if !embedding.is_empty() {
-            match search_by_embedding(&project_path, embedding, limit.max(10)).await {
-                Ok(vector_results) => {
-                    vector_hits = vector_results.len();
-                    for (idx, vr) in vector_results.iter().enumerate() {
-                        vector_rank.insert(vr.id.clone(), idx + 1);
-                        vector_score.insert(vr.id.clone(), vr.score);
-                    }
-                    materialize_vector_only_results(
-                        &vector_results,
-                        &page_paths_by_stem,
-                        &project_path,
-                        &mut results,
-                        include_content,
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[Search] vector search failed; falling back to keyword results: {err}"
-                    );
-                }
-            }
-        }
+    let (mut results, token_rank, vectors) = tokio::task::spawn_blocking(move || {
+        let (results, ranks) =
+            index::search_fts(&project_path, &query, limit, include_content, &mut vectors)
+                .map_err(|e| format!("Search index error: {e}"))?;
+        Ok::<_, String>((results, ranks, vectors))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let vector_hits = vectors.len();
+    let mut vector_rank = BTreeMap::new();
+    let mut vector_score = BTreeMap::new();
+    for (idx, vr) in vectors.iter().enumerate() {
+        vector_rank.insert(vr.id.clone(), idx + 1);
+        vector_score.insert(vr.id.clone(), vr.score);
     }
 
     if vector_hits == 0 {
@@ -364,44 +285,6 @@ async fn search_by_embedding(
     Ok(ranked)
 }
 
-fn materialize_vector_only_results(
-    vector_results: &[PageVectorResult],
-    page_paths_by_stem: &BTreeMap<String, String>,
-    project_path: &str,
-    results: &mut Vec<ProjectSearchResult>,
-    include_content: bool,
-) {
-    let mut known: BTreeSet<String> = results.iter().map(|r| file_stem(&r.path)).collect();
-    for vr in vector_results {
-        if known.contains(&vr.id) {
-            continue;
-        }
-        if let Some(rel) = page_paths_by_stem.get(&vr.id) {
-            let path = Path::new(project_path).join(rel);
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let file_name = Path::new(&rel)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let title = extract_title(&content, file_name);
-            let snippet = build_vector_snippet(vr);
-            results.push(ProjectSearchResult {
-                path: rel.clone(),
-                title,
-                snippet,
-                title_match: false,
-                score: 0.0,
-                vector_score: Some(vr.score),
-                images: extract_image_refs(&content),
-                content: include_content.then_some(content),
-            });
-            known.insert(vr.id.clone());
-        }
-    }
-}
-
 fn build_vector_snippet(result: &PageVectorResult) -> String {
     let mut text = result.chunk_text.trim().replace('\n', " ");
     if text.is_empty() {
@@ -417,72 +300,6 @@ fn build_vector_snippet(result: &PageVectorResult) -> String {
     } else {
         format!("{heading}: {text}")
     }
-}
-
-fn score_file(
-    project_path: &str,
-    path: &Path,
-    content: &str,
-    tokens: &[String],
-    query_phrase: &str,
-    query: &str,
-    include_content: bool,
-) -> Option<ProjectSearchResult> {
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let title = extract_title(content, file_name);
-    let title_text = format!("{title} {file_name}");
-    let title_lower = title_text.to_lowercase();
-    let content_lower = content.to_lowercase();
-    let stem = file_name.trim_end_matches(".md").to_lowercase();
-
-    let filename_exact = !query_phrase.is_empty() && stem == query_phrase;
-    let title_has_phrase = !query_phrase.is_empty() && title_lower.contains(query_phrase);
-    let content_phrase_occ =
-        count_occurrences(&content_lower, query_phrase).min(MAX_PHRASE_OCC_COUNTED);
-    let title_token_score = token_match_score(&title_text, tokens);
-    let content_token_score = token_match_score(content, tokens);
-
-    if !filename_exact
-        && !title_has_phrase
-        && content_phrase_occ == 0
-        && title_token_score == 0
-        && content_token_score == 0
-    {
-        return None;
-    }
-
-    let score = (if filename_exact {
-        FILENAME_EXACT_BONUS
-    } else {
-        0.0
-    }) + (if title_has_phrase {
-        PHRASE_IN_TITLE_BONUS
-    } else {
-        0.0
-    }) + content_phrase_occ as f64 * PHRASE_IN_CONTENT_PER_OCC
-        + title_token_score as f64 * TITLE_TOKEN_WEIGHT
-        + content_token_score as f64 * CONTENT_TOKEN_WEIGHT;
-
-    let snippet_anchor = if content_phrase_occ > 0 {
-        query_phrase.to_string()
-    } else {
-        tokens
-            .iter()
-            .find(|token| content_lower.contains(token.as_str()))
-            .cloned()
-            .unwrap_or_else(|| query.to_string())
-    };
-
-    Some(ProjectSearchResult {
-        path: relative_to_project(project_path, path),
-        title,
-        snippet: build_snippet(content, &snippet_anchor),
-        title_match: title_token_score > 0 || title_has_phrase,
-        score,
-        vector_score: None,
-        images: extract_image_refs(content),
-        content: include_content.then_some(content.to_string()),
-    })
 }
 
 const KOREAN_PARTICLES: &[&str] = &[
@@ -702,13 +519,6 @@ fn token_match_score(text: &str, tokens: &[String]) -> usize {
         .iter()
         .filter(|token| lower.contains(token.as_str()))
         .count()
-}
-
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    haystack.match_indices(needle).count()
 }
 
 pub fn extract_title(content: &str, file_name: &str) -> String {
@@ -1104,13 +914,6 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-fn relative_to_project(project_path: &str, path: &Path) -> String {
-    let root = Path::new(project_path);
-    path.strip_prefix(root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
-}
-
 fn file_stem(path: &str) -> String {
     Path::new(path)
         .file_stem()
@@ -1128,7 +931,8 @@ mod tests {
     fn tmp_project() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("llm-wiki-search-test-{id}"));
+        let path =
+            std::env::temp_dir().join(format!("llm-wiki-search-test-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("wiki/concepts")).unwrap();
         path
@@ -1391,25 +1195,20 @@ mod tests {
             "wiki/custom/deep-page.md",
             "---\ntitle: Deep Page\n---\n\n# Deep Page\n\nThe literal query is absent here.",
         );
-        let vector_results = vec![PageVectorResult {
+        let mut vector_results = vec![PageVectorResult {
             id: "deep-page".to_string(),
             score: 0.91,
             chunk_text: "A semantic chunk explains the actual reason for retrieval.".to_string(),
             heading_path: "Section > Detail".to_string(),
         }];
-        let mut results = Vec::new();
-        let pages = BTreeMap::from([(
-            "deep-page".to_string(),
-            "wiki/custom/deep-page.md".to_string(),
-        )]);
-
-        materialize_vector_only_results(
-            &vector_results,
-            &pages,
+        let (results, _) = index::search_fts(
             &root.to_string_lossy(),
-            &mut results,
+            "unrelated",
+            10,
             false,
-        );
+            &mut vector_results,
+        )
+        .unwrap();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "wiki/custom/deep-page.md");
@@ -1590,5 +1389,95 @@ mod tests {
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].title, "포켓도어 점검 접근");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn incremental_fts_sync_and_rollback() {
+        let root = tmp_project();
+        let project = root.to_str().unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("search/schema.sql")).unwrap();
+        write_page(&root, "wiki/a.md", "# before");
+        write_page(&root, "wiki/b.md", "# unchanged");
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 2);
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 0);
+        write_page(&root, "wiki/a.md", "# after edit");
+        fs::remove_file(root.join("wiki/b.md")).unwrap();
+        fs::write(root.join("wiki/bad.md"), [0xff]).unwrap();
+        assert!(index::sync_fts_index(&mut db, project).is_err());
+        let hits = |q: &str, db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT count(*) FROM docs_fts WHERE docs_fts MATCH ?",
+                [q],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits("before OR unchanged", &db), 2);
+        fs::remove_file(root.join("wiki/bad.md")).unwrap();
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 1);
+        assert_eq!(hits("before OR unchanged", &db), 0);
+        assert_eq!(hits("after", &db), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fts_handles_literals_duplicate_stems_and_rebuild() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(&root, "wiki/a/same.md", "# 포켓도어의 레일");
+        write_page(&root, "wiki/b/same.md", "# 포켓도어를 확인");
+        let mut vectors = vec![PageVectorResult {
+            id: "same".into(),
+            score: 0.9,
+            chunk_text: "ambiguous".into(),
+            heading_path: String::new(),
+        }];
+        let (results, ranks) =
+            index::search_fts(&project, "포켓도어", 1, false, &mut vectors).unwrap();
+        assert_eq!(ranks.len(), 2);
+        assert!(vectors.is_empty());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].content.is_none());
+        fs::remove_file(root.join(".llm-wiki/search-fts.sqlite")).unwrap();
+        let out = search_project_inner(
+            project.clone(),
+            "\"포켓도어\" OR (NOT *".into(),
+            10,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.results.len(), 2);
+        assert!(out.results[0].content.is_some());
+        let out = search_project_inner(project, "*()".into(), 10, false, None)
+            .await
+            .unwrap();
+        assert!(out.results.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "local 10000-page latency measurement"]
+    fn fts_latency() {
+        let root = tmp_project();
+        for i in 0..10000 {
+            let body = if i % 100 == 0 {
+                "포켓도어를 수리"
+            } else {
+                "합판과 목재"
+            };
+            write_page(&root, &format!("wiki/concepts/p{i}.md"), body);
+        }
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            let (_, ranks) =
+                index::search_fts(root.to_str().unwrap(), "포켓도어의", 20, false, &mut vec![])
+                    .unwrap();
+            assert_eq!(ranks.len(), 100);
+            eprintln!("FTS sync + search {:?}", start.elapsed());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

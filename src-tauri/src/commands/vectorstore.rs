@@ -48,6 +48,67 @@ fn db_path(project_path: &str) -> String {
     format!("{}/.llm-wiki/lancedb", project_path.replace('\\', "/"))
 }
 
+// A per-path cell coalesces concurrent opens without holding a global
+// lock across I/O. Evict only the generation that actually failed.
+type Slot = Arc<tokio::sync::OnceCell<lancedb::Connection>>;
+static CONNECTIONS: OnceLock<tokio::sync::RwLock<HashMap<String, Slot>>> = OnceLock::new();
+
+async fn database(project: &str) -> Result<(lancedb::Connection, Vec<String>), String> {
+    checked_database(&db_path(project), |db| async move {
+        db.table_names()
+            .execute()
+            .await
+            .map_err(|e| format!("List tables error: {e}"))
+    })
+    .await
+}
+
+// Only retry connection establishment and the initial read. Replaying
+// mutations after a partial write could duplicate or remove chunks.
+async fn checked_database<F, Fut>(
+    path: &str,
+    probe: F,
+) -> Result<(lancedb::Connection, Vec<String>), String>
+where
+    F: Fn(lancedb::Connection) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    let pool = CONNECTIONS.get_or_init(Default::default);
+    for attempt in 0..2 {
+        let existing = pool.read().await.get(path).cloned();
+        let cell = match existing {
+            Some(slot) => slot,
+            None => pool.write().await.entry(path.into()).or_default().clone(),
+        };
+        let error = match cell
+            .get_or_try_init(|| async {
+                connect(path)
+                    .execute()
+                    .await
+                    .map_err(|e| format!("DB connect error: {e}"))
+            })
+            .await
+        {
+            Ok(db) => match probe(db.clone()).await {
+                Ok(tables) => return Ok((db.clone(), tables)),
+                Err(err) => err,
+            },
+            Err(err) => err,
+        };
+        let mut guard = pool.write().await;
+        if guard
+            .get(path)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            guard.remove(path);
+        }
+        if attempt == 1 {
+            return Err(error);
+        }
+    }
+    unreachable!()
+}
+
 fn vectorstore_v2_lock(project_path: &str) -> Arc<tokio::sync::RwLock<()>> {
     let key = db_path(project_path);
     let locks = VECTORSTORE_V2_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -156,21 +217,12 @@ pub async fn vector_upsert(
     run_guarded_async("vector_upsert", async move {
         validate_page_id(&page_id)?;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
         let dim = embedding.len() as i32;
         let schema = make_schema(dim);
         let batch = make_batch(schema.clone(), &page_id, embedding, dim)?;
         let data = vec![batch];
 
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if tables.contains(&TABLE_V1.to_string()) {
             let table = db
@@ -212,16 +264,7 @@ pub async fn vector_search(
     top_k: usize,
 ) -> Result<Vec<VectorSearchResult>, String> {
     run_guarded_async("vector_search", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V1.to_string()) {
             return Ok(vec![]);
@@ -279,16 +322,7 @@ pub async fn vector_delete(project_path: String, page_id: String) -> Result<(), 
     run_guarded_async("vector_delete", async move {
         validate_page_id(&page_id)?;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V1.to_string()) {
             return Ok(());
@@ -314,16 +348,7 @@ pub async fn vector_delete(project_path: String, page_id: String) -> Result<(), 
 #[tauri::command]
 pub async fn vector_count(project_path: String) -> Result<usize, String> {
     run_guarded_async("vector_count", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V1.to_string()) {
             return Ok(0);
@@ -477,20 +502,11 @@ pub async fn vector_upsert_chunks(
             return Err("Chunk #0 has empty embedding".to_string());
         }
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
         let schema = make_schema_v2(dim);
         let batch = make_batch_v2(schema.clone(), &page_id, &chunks, dim)?;
         let data = vec![batch];
 
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if tables.contains(&TABLE_V2.to_string()) {
             let table = db
@@ -539,16 +555,7 @@ pub async fn vector_search_chunks(
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V2.to_string()) {
             return Ok(vec![]);
@@ -628,16 +635,7 @@ pub async fn vector_delete_page(project_path: String, page_id: String) -> Result
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V2.to_string()) {
             return Ok(());
@@ -667,16 +665,7 @@ pub async fn vector_count_chunks(project_path: String) -> Result<usize, String> 
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V2.to_string()) {
             return Ok(0);
@@ -707,16 +696,7 @@ pub async fn vector_clear_chunks(project_path: String) -> Result<(), String> {
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V2.to_string()) {
             return Ok(());
@@ -741,16 +721,7 @@ pub async fn vector_optimize_chunks(project_path: String) -> Result<(), String> 
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V2.to_string()) {
             return Ok(());
@@ -796,16 +767,7 @@ pub async fn vector_optimize_chunks(project_path: String) -> Result<(), String> 
 #[tauri::command]
 pub async fn vector_legacy_row_count(project_path: String) -> Result<usize, String> {
     run_guarded_async("vector_legacy_row_count", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V1.to_string()) {
             return Ok(0);
@@ -833,16 +795,7 @@ pub async fn vector_legacy_row_count(project_path: String) -> Result<usize, Stri
 #[tauri::command]
 pub async fn vector_drop_legacy(project_path: String) -> Result<(), String> {
     run_guarded_async("vector_drop_legacy", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
+        let (db, tables) = database(&project_path).await?;
 
         if !tables.contains(&TABLE_V1.to_string()) {
             return Ok(());
@@ -891,6 +844,41 @@ mod tests_v2 {
         let p = std::env::temp_dir().join(format!("llm-wiki-vtest-{}-{}", ts, id));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn pool_is_project_scoped_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a = tmp_project().to_string_lossy().into_owned();
+        let b = tmp_project().to_string_lossy().into_owned();
+        database(&a).await.unwrap();
+        let pool = CONNECTIONS.get().unwrap();
+        let path = db_path(&a);
+        let first = pool.read().await[&path].clone();
+        database(&a).await.unwrap();
+        database(&b).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &pool.read().await[&path]));
+        assert!(!Arc::ptr_eq(&first, &pool.read().await[&db_path(&b)]));
+        let calls = AtomicUsize::new(0);
+        checked_database(&path, |_| async {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("stale".into())
+            } else {
+                Ok(vec![])
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &pool.read().await[&path]));
+        assert!(checked_database(&path, |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("unavailable".into())
+        })
+        .await
+        .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(!pool.read().await.contains_key(&path));
     }
 
     /// Deterministic toy embedding of fixed dim. Different seeds produce
