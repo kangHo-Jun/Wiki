@@ -485,6 +485,65 @@ fn score_file(
     })
 }
 
+const KOREAN_PARTICLES: &[&str] = &[
+    "에서는",
+    "에서도",
+    "에서의",
+    "으로는",
+    "으로도",
+    "에게서",
+    "한테서",
+    "부터는",
+    "까지는",
+    "보다는",
+    "처럼은",
+    "이라고는",
+    "이라고",
+    "인가요",
+    "입니까",
+    "에서",
+    "에게",
+    "한테",
+    "으로",
+    "까지",
+    "부터",
+    "보다",
+    "처럼",
+    "같이",
+    "하고",
+    "이나",
+    "이며",
+    "인가",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+];
+
+fn is_hangul(c: char) -> bool {
+    ('\u{ac00}'..='\u{d7af}').contains(&c)
+}
+
+fn strip_korean_particle(token: &str) -> String {
+    for suffix in KOREAN_PARTICLES {
+        if let Some(stem) = token.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 && stem.chars().any(is_hangul) {
+                return stem.to_string();
+            }
+        }
+    }
+    token.to_string()
+}
+
 pub fn tokenize_query(query: &str) -> Vec<String> {
     let raw = query
         .to_lowercase()
@@ -497,8 +556,10 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for token in raw {
         let chars = token.chars().collect::<Vec<_>>();
-        let has_cjk = chars.iter().any(|c| ('\u{3400}'..='\u{9fff}').contains(c));
-        if has_cjk && chars.len() > 2 {
+        let has_han = chars.iter().any(|c| ('\u{3400}'..='\u{9fff}').contains(c));
+        let has_hangul = chars.iter().any(|&c| is_hangul(c));
+
+        if has_han && chars.len() > 2 {
             for pair in chars.windows(2) {
                 out.push(pair.iter().collect());
             }
@@ -509,6 +570,24 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
                 }
             }
             out.push(token);
+        } else if has_hangul {
+            let stem = strip_korean_particle(&token);
+            if is_stop_word(&stem) {
+                continue;
+            }
+            let stem_chars = stem.chars().collect::<Vec<_>>();
+            out.push(stem.clone());
+            if stem != token {
+                out.push(token);
+            }
+            if stem_chars.len() >= 3 {
+                for pair in stem_chars.windows(2) {
+                    let bigram: String = pair.iter().collect();
+                    if !is_stop_word(&bigram) {
+                        out.push(bigram);
+                    }
+                }
+            }
         } else {
             out.push(token);
         }
@@ -586,6 +665,30 @@ fn is_stop_word(token: &str) -> bool {
             | "that"
             | "these"
             | "those"
+            | "무엇"
+            | "어떻게"
+            | "어떤"
+            | "어디"
+            | "언제"
+            | "얼마"
+            | "인가"
+            | "인가요"
+            | "있나요"
+            | "입니까"
+            | "하는"
+            | "되는"
+            | "대한"
+            | "관한"
+            | "통해"
+            | "위해"
+            | "경우"
+            | "때문"
+            | "정도"
+            | "그리고"
+            | "하지만"
+            | "그러나"
+            | "또는"
+            | "곳인가"
     )
 }
 
@@ -1409,6 +1512,83 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.results[0].title, "Phrase");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn conflicting_pages_are_not_ranked_by_frontmatter_date() {
+        let root = tmp_project();
+        write_page(
+            &root,
+            "wiki/entities/a-old.md",
+            "---\ntype: entity\ntitle: 기존 기록\ncreated: 2025-01-01\nupdated: 2025-01-01\n---\n\nA 도매상은 5곳이다.",
+        );
+        write_page(
+            &root,
+            "wiki/queries/z-new.md",
+            "---\ntype: query\ntitle: 최신 기록\ncreated: 2026-07-20\nupdated: 2026-07-20\n---\n\nA 도매상은 4곳이다. 최신 정보다.",
+        );
+
+        let out = search_project_inner(
+            root.to_string_lossy().to_string(),
+            "A 도매상은 몇 곳인가".into(),
+            20,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.results.len(), 2);
+        assert_eq!(out.results[0].path, "wiki/entities/a-old.md");
+        assert_eq!(out.results[1].path, "wiki/queries/z-new.md");
+        assert!(out.results[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("updated: 2025-01-01"));
+        assert!(out.results[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("updated: 2026-07-20"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tokenizes_hangul_bigrams_and_strips_particles() {
+        let tokens = tokenize_query("포켓도어의 수리방법을 어떻게 확인하나요?");
+        assert!(tokens.contains(&"포켓도어".to_string()));
+        assert!(tokens.contains(&"포켓".to_string()));
+        assert!(tokens.contains(&"도어".to_string()));
+        assert!(tokens.contains(&"수리방법".to_string()));
+        assert!(tokens.contains(&"수리".to_string()));
+        assert!(tokens.contains(&"방법".to_string()));
+        assert!(!tokens.contains(&"어떻게".to_string()));
+        assert!(!tokens.contains(&"포".to_string()));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_matches_korean_particle_inflections() {
+        let root = tmp_project();
+        write_page(
+            &root,
+            "wiki/concepts/pocket-door.md",
+            "---\ntitle: 포켓도어 점검 접근\n---\n\n# 포켓도어 점검 접근\n\n포켓도어 레일 수리 시 상부 점검구가 필요하다.",
+        );
+
+        let out = search_project_inner(
+            root.to_string_lossy().to_string(),
+            "포켓도어의 레일을 수리하는 방법".into(),
+            20,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].title, "포켓도어 점검 접근");
         let _ = fs::remove_dir_all(root);
     }
 }
