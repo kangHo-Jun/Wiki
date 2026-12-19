@@ -37,6 +37,14 @@ pub struct ProjectSearchResult {
     pub images: Vec<SearchImageRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +81,7 @@ pub async fn search_project(
     include_content: Option<bool>,
     query_embedding: Option<Vec<f32>>,
     embedding_config: Option<SearchEmbeddingConfig>,
+    as_of: Option<String>,
 ) -> Result<ProjectSearchResponse, String> {
     run_guarded_async("search_project", async move {
         let query_embedding =
@@ -83,6 +92,7 @@ pub async fn search_project(
             top_k.unwrap_or(DEFAULT_RESULTS),
             include_content.unwrap_or(false),
             query_embedding,
+            as_of,
         )
         .await
     })
@@ -128,6 +138,7 @@ pub async fn search_project_inner(
     top_k: usize,
     include_content: bool,
     query_embedding: Option<Vec<f32>>,
+    as_of: Option<String>,
 ) -> Result<ProjectSearchResponse, String> {
     if query.trim().is_empty() {
         return Err("query is required".to_string());
@@ -143,9 +154,15 @@ pub async fn search_project_inner(
         None => vec![],
     };
     let (mut results, token_rank, vectors) = tokio::task::spawn_blocking(move || {
-        let (results, ranks) =
-            index::search_fts(&project_path, &query, limit, include_content, &mut vectors)
-                .map_err(|e| format!("Search index error: {e}"))?;
+        let (results, ranks) = index::search_fts(
+            &project_path,
+            &query,
+            limit,
+            include_content,
+            as_of.as_deref(),
+            &mut vectors,
+        )
+        .map_err(|e| format!("Search index error: {e}"))?;
         Ok::<_, String>((results, ranks, vectors))
     })
     .await
@@ -199,8 +216,15 @@ fn apply_rrf_scores(
     vector_score: &BTreeMap<String, f32>,
 ) {
     for result in results {
-        let token = token_rank.get(&normalize_path(&result.path)).copied();
-        let vector = vector_rank.get(&file_stem(&result.path)).copied();
+        let rel = normalize_path(&result.path);
+        let stem = file_stem(&result.path);
+        let token = token_rank.get(&rel).copied();
+        // Prefer canonical project-relative path key; fall back to legacy stem key
+        // only when no canonical entry exists.
+        let vector = vector_rank
+            .get(&rel)
+            .or_else(|| vector_rank.get(&stem))
+            .copied();
         let mut rrf = 0.0;
         if let Some(rank) = token {
             rrf += 1.0 / (RRF_K + rank as f64);
@@ -208,7 +232,11 @@ fn apply_rrf_scores(
         if let Some(rank) = vector {
             rrf += 1.0 / (RRF_K + rank as f64);
         }
-        if let Some(score) = vector_score.get(&file_stem(&result.path)).copied() {
+        if let Some(score) = vector_score
+            .get(&rel)
+            .or_else(|| vector_score.get(&stem))
+            .copied()
+        {
             result.vector_score = Some(score);
         }
         result.score = rrf;
@@ -954,6 +982,10 @@ mod tests {
             vector_score: None,
             images: vec![],
             content: None,
+            valid_from: None,
+            valid_to: None,
+            updated_at: None,
+            supersedes: None,
         }
     }
 
@@ -1206,6 +1238,7 @@ mod tests {
             "unrelated",
             10,
             false,
+            None,
             &mut vector_results,
         )
         .unwrap();
@@ -1251,6 +1284,7 @@ mod tests {
             20,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1276,6 +1310,7 @@ mod tests {
             "默会知识".into(),
             20,
             false,
+            None,
             None,
         )
         .await
@@ -1306,6 +1341,7 @@ mod tests {
             20,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1333,6 +1369,7 @@ mod tests {
             "A 도매상은 몇 곳인가".into(),
             20,
             true,
+            None,
             None,
         )
         .await
@@ -1381,6 +1418,7 @@ mod tests {
             "포켓도어의 레일을 수리하는 방법".into(),
             20,
             false,
+            None,
             None,
         )
         .await
@@ -1434,7 +1472,7 @@ mod tests {
             heading_path: String::new(),
         }];
         let (results, ranks) =
-            index::search_fts(&project, "포켓도어", 1, false, &mut vectors).unwrap();
+            index::search_fts(&project, "포켓도어", 1, false, None, &mut vectors).unwrap();
         assert_eq!(ranks.len(), 2);
         assert!(vectors.is_empty());
         assert_eq!(results.len(), 1);
@@ -1446,15 +1484,150 @@ mod tests {
             10,
             true,
             None,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(out.results.len(), 2);
         assert!(out.results[0].content.is_some());
-        let out = search_project_inner(project, "*()".into(), 10, false, None)
+        let out = search_project_inner(project, "*()".into(), 10, false, None, None)
             .await
             .unwrap();
         assert!(out.results.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rrf_prefers_canonical_rel_path_over_legacy_stem() {
+        let mut results = vec![
+            result("wiki/doors/spec.md"),
+            result("wiki/gypsum/spec.md"),
+        ];
+        let token_rank = BTreeMap::from([
+            ("wiki/doors/spec.md".to_string(), 1),
+            ("wiki/gypsum/spec.md".to_string(), 2),
+        ]);
+        let vector_rank = BTreeMap::from([
+            ("wiki/gypsum/spec.md".to_string(), 1),
+            ("wiki/doors/spec.md".to_string(), 3),
+        ]);
+        let vector_score = BTreeMap::from([
+            ("wiki/gypsum/spec.md".to_string(), 0.96),
+            ("wiki/doors/spec.md".to_string(), 0.40),
+        ]);
+
+        apply_rrf_scores(&mut results, &token_rank, &vector_rank, &vector_score);
+        assert_eq!(results[0].vector_score, Some(0.40));
+        assert_eq!(results[1].vector_score, Some(0.96));
+    }
+
+    #[test]
+    fn duplicate_stems_with_canonical_vector_ids_resolve_independently() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(&root, "wiki/doors/spec.md", "# 도어 규격\n\nABS 도어 규격");
+        write_page(&root, "wiki/gypsum/spec.md", "# 석고보드 규격\n\n방화 석고보드 규격");
+        let mut vectors = vec![
+            PageVectorResult {
+                id: "wiki/gypsum/spec.md".into(),
+                score: 0.94,
+                chunk_text: "방화 석고보드 12.5mm 규격".into(),
+                heading_path: "규격".into(),
+            },
+            PageVectorResult {
+                id: "spec".into(),
+                score: 0.50,
+                chunk_text: "ambiguous legacy stem".into(),
+                heading_path: String::new(),
+            },
+        ];
+        let (results, _) =
+            index::search_fts(&project, "없는단어", 10, false, None, &mut vectors).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].id, "wiki/gypsum/spec.md");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, "wiki/gypsum/spec.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bitemporal_as_of_distinguishes_old_and_new_prices() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-2025.md",
+            "---\ntitle: 2025 석고보드 단가표\nvalid_from: 2025-01-01\nvalid_to: 2025-12-31\nupdated_at: 2025-01-10\n---\n\n일반 석고보드 9.5mm 단가는 3,900원이다.",
+        );
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-2026.md",
+            "---\ntitle: 2026 석고보드 단가표\nvalid_from: 2026-01-01\nupdated_at: 2026-01-05\nsupersedes: wiki/pricing/gypsum-2025.md\n---\n\n일반 석고보드 9.5mm 단가는 4,400원이다.",
+        );
+
+        let current = search_project_inner(
+            project.clone(),
+            "석고보드 단가".into(),
+            10,
+            false,
+            None,
+            Some("2026-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(current.results.len(), 1);
+        assert_eq!(current.results[0].path, "wiki/pricing/gypsum-2026.md");
+        assert_eq!(
+            current.results[0].supersedes.as_deref(),
+            Some("wiki/pricing/gypsum-2025.md")
+        );
+
+        let past = search_project_inner(
+            project,
+            "석고보드 단가".into(),
+            10,
+            false,
+            None,
+            Some("2025-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(past.results.len(), 1);
+        assert_eq!(past.results[0].path, "wiki/pricing/gypsum-2025.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bitemporal_rejects_inverted_validity_and_handles_cyclic_supersedes() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/rules/inverted.md",
+            "---\ntitle: 잘못된 유효기간\nvalid_from: 2026-12-01\nvalid_to: 2026-01-01\n---\n\n시공 기준 역전 테스트",
+        );
+        write_page(
+            &root,
+            "wiki/rules/cycle-a.md",
+            "---\ntitle: 순환 A\nvalid_from: 2026-01-01\nsupersedes: wiki/rules/cycle-b.md\n---\n\n시공 기준 순환 A",
+        );
+        write_page(
+            &root,
+            "wiki/rules/cycle-b.md",
+            "---\ntitle: 순환 B\nvalid_from: 2026-01-01\nsupersedes: wiki/rules/cycle-a.md\n---\n\n시공 기준 순환 B",
+        );
+
+        let out = search_project_inner(
+            project,
+            "시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("2026-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert!(!out.results.iter().any(|r| r.path == "wiki/rules/inverted.md"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1473,7 +1646,7 @@ mod tests {
         for _ in 0..6 {
             let start = std::time::Instant::now();
             let (_, ranks) =
-                index::search_fts(root.to_str().unwrap(), "포켓도어의", 20, false, &mut vec![])
+                index::search_fts(root.to_str().unwrap(), "포켓도어의", 20, false, None, &mut vec![])
                     .unwrap();
             assert_eq!(ranks.len(), 100);
             eprintln!("FTS sync + search {:?}", start.elapsed());

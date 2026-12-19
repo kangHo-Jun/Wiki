@@ -12,11 +12,13 @@ CREATE TABLE IF NOT EXISTS docs (
     valid_from   TEXT,
     valid_to     TEXT,
     updated_at   TEXT,
+    supersedes   TEXT,
     body         TEXT NOT NULL,
     terms_2gram  TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_docs_stem ON docs(stem);
+CREATE INDEX IF NOT EXISTS idx_docs_supersedes ON docs(supersedes);
 
 -- Keep the metadata scan off the pages containing Markdown bodies.
 CREATE INDEX IF NOT EXISTS idx_docs_snapshot ON docs(rel_path, mtime_ns, size_bytes);

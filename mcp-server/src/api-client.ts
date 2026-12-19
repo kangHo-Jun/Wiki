@@ -28,6 +28,10 @@ export interface ApiSearchResult {
   titleMatch?: boolean
   images?: Array<{ url: string; alt: string }>
   vectorScore?: number | null
+  validFrom?: string
+  validTo?: string
+  updatedAt?: string
+  supersedes?: string
 }
 
 export interface ApiSearchResponse {
@@ -176,13 +180,14 @@ export class LlmWikiApiClient {
     }
   }
 
-  async search(projectId = "current", query: string, options: { topK?: number; includeContent?: boolean } = {}): Promise<ApiSearchResponse> {
+  async search(projectId = "current", query: string, options: { topK?: number; includeContent?: boolean; asOf?: string } = {}): Promise<ApiSearchResponse> {
     const json = await this.request(`/projects/${encodeURIComponent(projectId)}/search`, {
       method: "POST",
       body: {
         query,
         topK: options.topK,
         includeContent: options.includeContent,
+        ...(options.asOf ? { asOf: options.asOf } : {}),
       },
     })
     return {
@@ -281,6 +286,10 @@ function parseSearchResult(value: unknown): ApiSearchResult {
       return { url: String(item.url ?? ""), alt: String(item.alt ?? "") }
     }) : [],
     vectorScore: numberOrUndefined(obj.vectorScore) ?? null,
+    ...(typeof obj.validFrom === "string" ? { validFrom: obj.validFrom } : {}),
+    ...(typeof obj.validTo === "string" ? { validTo: obj.validTo } : {}),
+    ...(typeof obj.updatedAt === "string" ? { updatedAt: obj.updatedAt } : {}),
+    ...(typeof obj.supersedes === "string" ? { supersedes: obj.supersedes } : {}),
   }
 }
 

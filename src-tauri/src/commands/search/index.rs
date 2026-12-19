@@ -1,8 +1,8 @@
 use super::*;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     time::{Duration, UNIX_EPOCH},
 };
@@ -10,6 +10,181 @@ use walkdir::{DirEntry, WalkDir};
 
 type IndexResult<T> = Result<T, Box<dyn std::error::Error>>;
 type Ranks = BTreeMap<String, usize>;
+
+#[derive(Debug, Default)]
+struct FrontmatterMeta {
+    page_type: String,
+    valid_from: Option<String>,
+    valid_to: Option<String>,
+    updated_at: Option<String>,
+    supersedes: Option<String>,
+}
+
+fn is_valid_iso_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_iso_date(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches(['"', '\'']).trim();
+    if is_valid_iso_date(cleaned) {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_supersedes(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.ends_with('/')
+        || cleaned.contains("//")
+        || cleaned.split('/').any(|s| s == "." || s == "..")
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn parse_frontmatter_meta(body: &str) -> FrontmatterMeta {
+    let mut meta = FrontmatterMeta::default();
+    let mut lines = body.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return meta;
+    }
+    let mut fallback_updated: Option<String> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "type" => {
+                meta.page_type = val.trim_matches(['"', '\'']).trim().to_string();
+            }
+            "valid_from" => {
+                meta.valid_from = parse_iso_date(val);
+            }
+            "valid_to" => {
+                meta.valid_to = parse_iso_date(val);
+            }
+            "updated_at" => {
+                meta.updated_at = parse_iso_date(val);
+            }
+            "updated" => {
+                fallback_updated = parse_iso_date(val);
+            }
+            "supersedes" => {
+                meta.supersedes = normalize_supersedes(val);
+            }
+            _ => {}
+        }
+    }
+    if meta.updated_at.is_none() {
+        meta.updated_at = fallback_updated;
+    }
+    meta
+}
+
+/// Safely upgrade pre-P1 SQLite FTS databases in place without losing rows.
+pub(super) fn ensure_temporal_columns(db: &Connection) -> rusqlite::Result<()> {
+    let mut has_supersedes = false;
+    {
+        let mut stmt = db.prepare("PRAGMA table_info(docs)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == "supersedes" {
+                has_supersedes = true;
+                break;
+            }
+        }
+    }
+    if !has_supersedes {
+        db.execute("ALTER TABLE docs ADD COLUMN supersedes TEXT", [])?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_docs_supersedes ON docs(supersedes)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Check bi-temporal validity at `as_of` (YYYY-MM-DD), ignoring file mtime.
+/// Rejects inverted ranges (`valid_from > valid_to`), out-of-window docs,
+/// and docs superseded by another doc that is active at `as_of` (cycle-safe).
+fn is_doc_valid_at(
+    tx: &Transaction<'_>,
+    rel_path: &str,
+    valid_from: Option<&str>,
+    valid_to: Option<&str>,
+    as_of: &str,
+    visited: &mut BTreeSet<String>,
+) -> rusqlite::Result<bool> {
+    if let (Some(vf), Some(vt)) = (valid_from, valid_to) {
+        if vf > vt {
+            return Ok(false);
+        }
+    }
+    if let Some(vf) = valid_from {
+        if as_of < vf {
+            return Ok(false);
+        }
+    }
+    if let Some(vt) = valid_to {
+        if as_of > vt {
+            return Ok(false);
+        }
+    }
+    if !visited.insert(rel_path.to_string()) {
+        // Cycle detected in `supersedes` chain — fail closed safely without looping.
+        return Ok(false);
+    }
+
+    let mut stmt = tx.prepare_cached(
+        "SELECT rel_path, valid_from, valid_to FROM docs WHERE supersedes = ?",
+    )?;
+    let replacements: Vec<(String, Option<String>, Option<String>)> = stmt
+        .query_map([rel_path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (rep_path, rep_vf, rep_vt) in replacements {
+        if rep_path == rel_path {
+            // Self-supersedes is invalid; do not treat as active replacement.
+            continue;
+        }
+        if visited.contains(&rep_path) {
+            // Cyclic supersedes chain — do not let a cycle hide both docs silently or loop.
+            continue;
+        }
+        if is_doc_valid_at(
+            tx,
+            &rep_path,
+            rep_vf.as_deref(),
+            rep_vt.as_deref(),
+            as_of,
+            visited,
+        )? {
+            return Ok(false);
+        }
+    }
+    visited.remove(rel_path);
+    Ok(true)
+}
 
 // Read only file metadata in parallel. Bound the workers and avoid
 // spawning threads for small projects. SQLite writes stay on one thread.
@@ -72,6 +247,7 @@ fn snapshot(project: &str) -> std::io::Result<Vec<(String, i64, u64)>> {
 // A partial walk must never be mistaken for deletions. Serialize snapshots
 // before scanning, and roll back the entire delta on a walk or read error.
 pub(super) fn sync_fts_index(db: &mut Connection, project: &str) -> IndexResult<usize> {
+    ensure_temporal_columns(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (mut old, files) = std::thread::scope(|scope| -> IndexResult<_> {
         let scan = scope.spawn(|| snapshot(project));
@@ -90,11 +266,14 @@ pub(super) fn sync_fts_index(db: &mut Connection, project: &str) -> IndexResult<
     })?;
     let mut reads = 0;
     {
-        let mut upsert = tx.prepare("INSERT INTO docs(rel_path,stem,title,page_type,mtime_ns,size_bytes,content_hash,body,terms_2gram)
-            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(rel_path) DO UPDATE SET
+        let mut upsert = tx.prepare(
+            "INSERT INTO docs(rel_path,stem,title,page_type,mtime_ns,size_bytes,content_hash,valid_from,valid_to,updated_at,supersedes,body,terms_2gram)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rel_path) DO UPDATE SET
             stem=excluded.stem,title=excluded.title,page_type=excluded.page_type,
             mtime_ns=excluded.mtime_ns,size_bytes=excluded.size_bytes,content_hash=excluded.content_hash,
-            body=excluded.body,terms_2gram=excluded.terms_2gram")?;
+            valid_from=excluded.valid_from,valid_to=excluded.valid_to,updated_at=excluded.updated_at,
+            supersedes=excluded.supersedes,body=excluded.body,terms_2gram=excluded.terms_2gram",
+        )?;
         for (rel, ns, size) in files {
             if old.remove(&rel) == Some((ns, size)) {
                 continue;
@@ -103,24 +282,28 @@ pub(super) fn sync_fts_index(db: &mut Connection, project: &str) -> IndexResult<
             reads += 1;
             let stem = file_stem(&rel);
             let title = extract_title(&body, &format!("{stem}.md"));
-            let mut lines = body.lines();
-            let kind = if lines.next() == Some("---") {
-                lines
-                    .take_while(|l| *l != "---")
-                    .find_map(|l| l.strip_prefix("type:"))
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches(['"', '\''])
-            } else {
-                ""
-            };
+            let fm = parse_frontmatter_meta(&body);
             let terms = format!(
                 "{} {}",
                 stem,
                 tokenize_query(&format!("{stem} {title} {body}")).join(" ")
             );
             let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
-            upsert.execute(params![rel, stem, title, kind, ns, size, hash, body, terms])?;
+            upsert.execute(params![
+                rel,
+                stem,
+                title,
+                fm.page_type,
+                ns,
+                size,
+                hash,
+                fm.valid_from,
+                fm.valid_to,
+                fm.updated_at,
+                fm.supersedes,
+                body,
+                terms
+            ])?;
         }
     }
     for rel in old.keys() {
@@ -135,8 +318,14 @@ pub(super) fn search_fts(
     query: &str,
     limit: usize,
     include_content: bool,
+    as_of: Option<&str>,
     vectors: &mut Vec<PageVectorResult>,
 ) -> IndexResult<(Vec<ProjectSearchResult>, Ranks)> {
+    if let Some(date) = as_of {
+        if !is_valid_iso_date(date) {
+            return Err(format!("as_of must be YYYY-MM-DD, got {date}").into());
+        }
+    }
     let root = Path::new(project);
     if !root.join("wiki").try_exists()? {
         vectors.clear();
@@ -170,27 +359,85 @@ pub(super) fn search_fts(
     if !clauses.is_empty() {
         let mut stmt = tx.prepare(
             "SELECT d.rel_path, -bm25(docs_fts,0.0,10.0,2.0,4.0)
-            + CASE WHEN lower(d.stem)=?1 THEN ?2 ELSE 0 END AS score
+            + CASE WHEN lower(d.stem)=?1 THEN ?2 ELSE 0 END AS score,
+            d.valid_from, d.valid_to
             FROM docs_fts JOIN docs d ON d.rowid=docs_fts.rowid
             WHERE docs_fts MATCH ?3 ORDER BY score DESC,d.rel_path",
         )?;
         let mut rows = stmt.query(params![phrase, FILENAME_EXACT_BONUS, clauses.join(" OR ")])?;
         while let Some(row) = rows.next()? {
             let rel: String = row.get(0)?;
+            let vf: Option<String> = row.get(2)?;
+            let vt: Option<String> = row.get(3)?;
+            if let Some(date) = as_of {
+                let mut visited = BTreeSet::new();
+                if !is_doc_valid_at(&tx, &rel, vf.as_deref(), vt.as_deref(), date, &mut visited)? {
+                    continue;
+                }
+            }
             if selected.len() < limit {
                 selected.push((rel.clone(), row.get::<_, f64>(1)?, None));
             }
             ranks.insert(rel, ranks.len() + 1);
         }
     }
-    // Keep all keyword ranks for RRF, but load bodies only for top hits and
-    // vector candidates. A legacy stem shared by two pages is ambiguous.
-    let mut lookup = tx.prepare("SELECT min(rel_path) FROM docs WHERE stem=? HAVING count(*)=1")?;
-    let mut resolved = Vec::new();
-    for v in vectors.drain(..) {
-        let mut rows = lookup.query([&v.id])?;
-        if let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
+
+    // Resolve vector candidates:
+    // 1. Canonical project-relative path (`wiki/.../file.md`) matches `docs.rel_path` directly.
+    // 2. Legacy stem (`file`) resolves ONLY when unambiguous (`count(*) = 1`).
+    // 3. When both legacy and canonical vectors exist for the same page, prefer canonical.
+    let mut lookup_rel =
+        tx.prepare("SELECT rel_path, valid_from, valid_to FROM docs WHERE rel_path=?")?;
+    let mut lookup_stem = tx.prepare(
+        "SELECT min(rel_path), min(valid_from), min(valid_to) FROM docs WHERE stem=? HAVING count(*)=1",
+    )?;
+    let mut resolved_by_path: HashMap<String, (PageVectorResult, bool)> = HashMap::new();
+    let mut resolved_order: Vec<String> = Vec::new();
+
+    for mut v in vectors.drain(..) {
+        let normalized_id = normalize_path(&v.id);
+        let is_canonical = normalized_id.contains('/');
+        let match_row: Option<(String, Option<String>, Option<String>)> = if is_canonical {
+            let mut rows = lookup_rel.query([&normalized_id])?;
+            match rows.next()? {
+                Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?)),
+                None => None,
+            }
+        } else {
+            let mut rows = lookup_stem.query([&normalized_id])?;
+            match rows.next()? {
+                Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?)),
+                None => None,
+            }
+        };
+
+        let Some((path, vf, vt)) = match_row else {
+            continue;
+        };
+        if let Some(date) = as_of {
+            let mut visited = BTreeSet::new();
+            if !is_doc_valid_at(&tx, &path, vf.as_deref(), vt.as_deref(), date, &mut visited)? {
+                continue;
+            }
+        }
+        v.id = path.clone();
+        match resolved_by_path.get(&path) {
+            Some((_, existing_is_canonical)) if *existing_is_canonical && !is_canonical => {
+                // Keep canonical rel_path vector over legacy stem vector.
+            }
+            Some(_) => {
+                resolved_by_path.insert(path, (v, is_canonical));
+            }
+            None => {
+                resolved_order.push(path.clone());
+                resolved_by_path.insert(path, (v, is_canonical));
+            }
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(resolved_order.len());
+    for path in resolved_order {
+        if let Some((v, _)) = resolved_by_path.remove(&path) {
             if !selected.iter().any(|(rel, _, _)| *rel == path) {
                 selected.push((path, 0., Some(resolved.len())));
             }
@@ -198,11 +445,29 @@ pub(super) fn search_fts(
         }
     }
     *vectors = resolved;
-    let mut load = tx.prepare("SELECT title,body FROM docs WHERE rel_path=?")?;
+
+    let mut load = tx.prepare(
+        "SELECT title, body, valid_from, valid_to, updated_at, supersedes FROM docs WHERE rel_path=?",
+    )?;
     let mut results = Vec::new();
     for (path, score, idx) in selected {
-        let (title, body): (String, String) =
-            load.query_row([&path], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (title, body, valid_from, valid_to, updated_at, supersedes): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = load.query_row([&path], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
         let vector = idx.map(|i| &vectors[i]);
         let snippet = if let Some(v) = vector {
             build_vector_snippet(v)
@@ -229,6 +494,10 @@ pub(super) fn search_fts(
             vector_score: vector.map(|v| v.score),
             images: extract_image_refs(&body),
             content: include_content.then_some(body),
+            valid_from,
+            valid_to,
+            updated_at,
+            supersedes,
         });
     }
     Ok((results, ranks))

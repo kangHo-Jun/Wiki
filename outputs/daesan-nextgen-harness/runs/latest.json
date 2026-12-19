@@ -1,0 +1,148 @@
+{
+  "timestamp": "2026-12-18 22:48:23",
+  "run_id": "run-20261218-224823",
+  "mode": "all",
+  "git_branch": "wiki-ops-2026-11-20",
+  "git_head": "2904e76",
+  "overall_passed": true,
+  "stages": {
+    "doctor": {
+      "passed": true,
+      "python_version": "3.13.18",
+      "sqlite_version": "3.53.1",
+      "fts5_available": true,
+      "safety_tripwire_active": true,
+      "tools": {
+        "python3": "/opt/homebrew/bin/python3",
+        "node": "/opt/homebrew/bin/node",
+        "npm": "/opt/homebrew/bin/npm",
+        "npx": "/opt/homebrew/bin/npx",
+        "cargo": null,
+        "rustc": null
+      },
+      "cargo_warning": "cargo not found in PATH — Rust cargo test will be SKIPPED until Rust toolchain is installed",
+      "git": {
+        "branch": "wiki-ops-2026-11-20",
+        "head": "2904e76",
+        "modified_tracked_count": 26,
+        "modified_tracked": [
+          "gitignore",
+          "HANDOFF.md",
+          "mcp-server/src/api-client.ts",
+          "mcp-server/src/index.ts",
+          "package-lock.json",
+          "package.json",
+          "src-tauri/src/api_server.rs",
+          "src-tauri/src/commands/search.rs",
+          "src-tauri/src/commands/search/index.rs",
+          "src-tauri/src/commands/search/schema.sql",
+          "src-tauri/src/commands/vectorstore.rs",
+          "src/components/layout/activity-panel.tsx",
+          "src/components/review/review-view.tsx",
+          "src/i18n/en.json",
+          "src/i18n/zh.json",
+          "src/lib/embedding.test.ts",
+          "src/lib/embedding.ts",
+          "src/lib/ingest-parse.test.ts",
+          "src/lib/ingest-queue.test.ts",
+          "src/lib/ingest-queue.ts",
+          "src/lib/ingest.scenarios.test.ts",
+          "src/lib/ingest.ts",
+          "src/lib/llm-client.test.ts",
+          "src/lib/llm-client.ts",
+          "src/lib/search.ts",
+          "src/lib/sweep-reviews.ts"
+        ]
+      }
+    },
+    "sandbox": {
+      "passed": true,
+      "elapsed_ms": 18.2,
+      "markdown_files": 17,
+      "mined_candidates": 12,
+      "kept_on_disk": false,
+      "sandbox_root": "(cleaned up)"
+    },
+    "regression": {
+      "passed": true,
+      "checks": {
+        "ts_typecheck": {
+          "cmd": "npm run typecheck",
+          "exit_code": 0,
+          "passed": true,
+          "elapsed_ms": 5701.9,
+          "stdout_tail": "> llm-wiki@0.4.25 typecheck\n> tsc --build --pretty",
+          "stderr_tail": ""
+        },
+        "vitest_search_p1": {
+          "cmd": "npx vitest run src/lib/search-rrf.test.ts src/lib/search.scenarios.test.ts src/lib/search-p1.test.ts src/lib/embedding.test.ts",
+          "exit_code": 0,
+          "passed": true,
+          "elapsed_ms": 1332.4,
+          "stdout_tail": "\u001b[22m\u001b[39m[Embedding] Indexed \"wiki/b.md\": 1/1 chunks (0 skipped) in 0ms\n\n \u001b[32m✓\u001b[39m src/lib/embedding.test.ts \u001b[2m(\u001b[22m\u001b[2m90 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 68\u001b[2mms\u001b[22m\u001b[39m\n\n\u001b[2m Test Files \u001b[22m \u001b[1m\u001b[32m4 passed\u001b[39m\u001b[22m\u001b[90m (4)\u001b[39m\n\u001b[2m      Tests \u001b[22m \u001b[1m\u001b[32m99 passed\u001b[39m\u001b[22m\u001b[90m (99)\u001b[39m\n\u001b[2m   Start at \u001b[22m 22:48:30\n\u001b[2m   Duration \u001b[22m 358ms\u001b[2m (transform 423ms, setup 91ms, import 434ms, tests 111ms, environment 0ms)\u001b[22m",
+          "stderr_tail": "\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity.\n\n\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity.\n\n\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity."
+        },
+        "mcp_build": {
+          "cmd": "npm run mcp:build",
+          "exit_code": 0,
+          "passed": true,
+          "elapsed_ms": 1057.5,
+          "stdout_tail": "> llm-wiki@0.4.25 mcp:build\n> npm --prefix mcp-server run build\n\n\n> llm-wiki-mcp-server@0.4.25 build\n> tsc -p tsconfig.json",
+          "stderr_tail": ""
+        },
+        "mcp_test": {
+          "cmd": "npm run mcp:test",
+          "exit_code": 0,
+          "passed": true,
+          "elapsed_ms": 1348.7,
+          "stdout_tail": "ℹ tests 14\nℹ suites 0\nℹ pass 14\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 138.441167",
+          "stderr_tail": ""
+        },
+        "flow_v2_suite": {
+          "cmd": "python3 -B outputs/daesan-flow-2026-12-17/test_flow_suite.py",
+          "exit_code": 0,
+          "passed": true,
+          "elapsed_ms": 197.2,
+          "stdout_tail": "PASS test_cross_id_duplicate_candidate\nPASS test_stale_missing_and_tampered_source\nPASS test_partial_and_full_scope\nPASS test_citation_requires_support\nPASS test_local_private_paraphrase_and_privacy_guard\nPASS test_all_gate_rejections\nPASS test_legacy_v1_db_migration\nALL 12/12 TESTS PASSED",
+          "stderr_tail": ""
+        },
+        "rust_cargo_test": {
+          "passed": true,
+          "skipped": true,
+          "reason": "cargo not installed in PATH"
+        }
+      }
+    },
+    "tdd": {
+      "passed": true,
+      "passed_count": 22,
+      "total_count": 22,
+      "elapsed_ms": 33.8,
+      "failures": []
+    },
+    "gypsum": {
+      "passed": true,
+      "elapsed_ms": 2.8,
+      "current_avg": 39.0,
+      "new_avg": 100.0,
+      "delta": 61.0,
+      "new_insights_count": 3
+    },
+    "nextgen_e2e": {
+      "passed": true,
+      "passed_count": 8,
+      "total_count": 8,
+      "elapsed_ms": 85.5,
+      "multi_material_avg": 100.0,
+      "delta_vs_legacy": 61.0,
+      "cross_material_principles": 2,
+      "material_families": [
+        "MDF",
+        "단열재·투습방수지",
+        "도어·철물",
+        "석고보드"
+      ],
+      "failures": []
+    }
+  }
+}

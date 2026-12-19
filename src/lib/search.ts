@@ -15,6 +15,16 @@ export interface SearchResult {
   score: number
   vectorScore?: number
   images: ImageRef[]
+  validFrom?: string
+  validTo?: string
+  updatedAt?: string
+  supersedes?: string
+}
+
+export interface SearchWikiOptions {
+  topK?: number
+  includeContent?: boolean
+  asOf?: string
 }
 
 interface BackendSearchResponse {
@@ -105,19 +115,25 @@ export function tokenizeQuery(query: string): string[] {
 export async function searchWiki(
   projectPath: string,
   query: string,
+  options?: SearchWikiOptions,
 ): Promise<SearchResult[]> {
   if (!query.trim()) return []
   const pp = normalizePath(projectPath)
   const embCfg = useWikiStore.getState().embeddingConfig
 
-  const response = await invoke<BackendSearchResponse>("search_project", {
+  const payload: Record<string, unknown> = {
     projectPath: pp,
     query,
-    topK: 20,
-    includeContent: false,
+    topK: options?.topK ?? 20,
+    includeContent: options?.includeContent ?? false,
     queryEmbedding: null,
     embeddingConfig: embCfg,
-  })
+  }
+  if (options?.asOf?.trim()) {
+    payload.asOf = options.asOf.trim()
+  }
+
+  const response = await invoke<BackendSearchResponse>("search_project", payload)
 
   return response.results.map((result) => ({
     ...result,

@@ -124,20 +124,29 @@ const TABLE_V1: &str = "wiki_vectors";
 /// v2 (current) table name. One row per CHUNK — a page is typically
 /// represented by multiple rows sharing the same `page_id`.
 const TABLE_V2: &str = "wiki_chunks_v2";
-const MAX_PAGE_ID_CHARS: usize = 256;
+const MAX_PAGE_ID_CHARS: usize = 512;
 static VECTORSTORE_V2_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>> =
     OnceLock::new();
 
 /// Validate page_id to prevent filter/path injection without rejecting
-/// legitimate Unicode wiki filenames. Page ids are wiki file stems; CJK
-/// letters, spaces, and punctuation such as `·` / `：` / `（` are valid page
-/// names, but quotes and separators are unsafe because we interpolate page_id
-/// into LanceDB filters (`page_id = '...'`) and derive debug chunk ids from it.
-/// Format/invisible characters are rejected so visually identical ids cannot
-/// differ only by soft hyphen, zero-width, bidi, tag, or separator characters.
+/// legitimate project-relative wiki paths (e.g. `wiki/doors/spec.md`) or
+/// legacy Unicode wiki stems. Forward slashes are allowed only inside safe
+/// relative POSIX paths (no leading/trailing `/`, no `//`, no `.` or `..`
+/// segments). Quotes, backslashes, control chars, and invisible format chars
+/// remain disallowed because `page_id` is interpolated into LanceDB filters.
 fn validate_page_id_common(page_id: &str) -> Result<(), String> {
     if page_id.is_empty() {
         return Err("Invalid page_id: empty or too long".to_string());
+    }
+    if page_id.starts_with('/') || page_id.ends_with('/') || page_id.contains("//") {
+        return Err(format!("Invalid page_id: unsafe path shape: {page_id}"));
+    }
+    for segment in page_id.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "Invalid page_id: path traversal segment not allowed: {page_id}"
+            ));
+        }
     }
 
     let mut char_count = 0usize;
@@ -160,7 +169,7 @@ fn is_disallowed_page_id_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '/' | '\\'
+            '\\'
                 | '\''
                 | '"'
                 | '\u{00AD}'
@@ -916,10 +925,19 @@ mod tests_v2 {
     }
 
     #[test]
-    fn page_id_validation_allows_unicode_wiki_stems() {
-        let page_id = "反硝化除磷·A2O：DPAO + 50% & x（测试），v1.2";
-        assert!(validate_page_id(page_id).is_ok());
-        assert!(validate_page_id_for_v2(page_id).is_ok());
+    fn page_id_validation_allows_unicode_and_relative_wiki_paths() {
+        for page_id in [
+            "反硝化除磷·A2O：DPAO + 50% & x（测试），v1.2",
+            "wiki/doors/spec.md",
+            "wiki/mdf/spec.md",
+            "wiki/concepts/포켓도어-점검.md",
+        ] {
+            assert!(validate_page_id(page_id).is_ok(), "{page_id:?} should be allowed");
+            assert!(
+                validate_page_id_for_v2(page_id).is_ok(),
+                "{page_id:?} should be allowed"
+            );
+        }
     }
 
     #[test]
@@ -927,7 +945,11 @@ mod tests_v2 {
         for page_id in [
             "bad'quote",
             "bad\"quote",
-            "bad/slash",
+            "/leading/slash.md",
+            "trailing/slash/",
+            "wiki//double-slash.md",
+            "wiki/../escape.md",
+            "wiki/./dot.md",
             "bad\\slash",
             "bad\nnewline",
             "bad\ttab",
@@ -951,6 +973,37 @@ mod tests_v2 {
                 "{page_id:?} should be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v2_duplicate_stems_in_different_folders_coexist_and_delete_independently() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+
+        vector_upsert_chunks(
+            pp.clone(),
+            "wiki/doors/spec.md".into(),
+            make_chunks("wiki/doors/spec.md", 2, 16),
+        )
+        .await
+        .unwrap();
+        vector_upsert_chunks(
+            pp.clone(),
+            "wiki/mdf/spec.md".into(),
+            make_chunks("wiki/mdf/spec.md", 3, 16),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 5);
+
+        vector_delete_page(pp.clone(), "wiki/doors/spec.md".into())
+            .await
+            .unwrap();
+        assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 3);
+        let hits = vector_search_chunks(pp, fake_embedding(0, 16), 10)
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.page_id == "wiki/mdf/spec.md"));
     }
 
     #[test]

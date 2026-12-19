@@ -62,6 +62,22 @@ let lastEmbeddingError: string | null = null
 const INCREMENTAL_OPTIMIZE_PAGE_THRESHOLD = 20
 const incrementalOptimizeCounts = new Map<string, number>()
 
+/**
+ * Normalize a wiki page path or legacy stem into the canonical LanceDB
+ * `page_id`. Full paths inside `projectPath` become project-relative POSIX
+ * paths (e.g. `wiki/doors/spec.md`) so same-stem files in different folders
+ * never collide. Legacy bare stems (e.g. `rope`) pass through unchanged for
+ * backward compatibility with older callers and delete paths.
+ */
+export function toCanonicalPageId(projectPath: string, pagePathOrId: string): string {
+  const normalizedId = normalizePath(pagePathOrId).trim()
+  const normalizedProject = normalizePath(projectPath).replace(/\/+$/, "")
+  if (normalizedProject && normalizedId.startsWith(`${normalizedProject}/`)) {
+    return normalizedId.slice(normalizedProject.length + 1)
+  }
+  return normalizedId.replace(/^\/+/, "")
+}
+
 export function getLastEmbeddingError(): string | null {
   return lastEmbeddingError
 }
@@ -638,15 +654,19 @@ export async function embedAllPages(
     return 0
   }
 
-  const mdFiles: { id: string; path: string }[] = []
+  const mdFiles: { id: string; stem: string; path: string }[] = []
   function walk(nodes: FileNode[]) {
     for (const node of nodes) {
       if (node.is_dir && node.children) {
         walk(node.children)
       } else if (!node.is_dir && node.name.endsWith(".md")) {
-        const id = node.name.replace(/\.md$/, "")
-        if (!["index", "log", "overview", "purpose", "schema"].includes(id)) {
-          mdFiles.push({ id, path: node.path })
+        const stem = node.name.replace(/\.md$/, "")
+        if (!["index", "log", "overview", "purpose", "schema"].includes(stem)) {
+          mdFiles.push({
+            id: toCanonicalPageId(pp, node.path),
+            stem,
+            path: node.path,
+          })
         }
       }
     }
@@ -672,7 +692,7 @@ export async function embedAllPages(
     for (const file of mdFiles) {
       try {
         const content = await readFile(file.path)
-        const title = extractEmbeddingTitle(content, file.id)
+        const title = extractEmbeddingTitle(content, file.stem)
         const prepared = await preparePageEmbeddingRows(file.id, title, content, cfg)
         if (prepared.status === "ready") {
           if (prepared.page.failedChunks > 0) {
@@ -742,7 +762,7 @@ export async function embedAllPages(
   for (const file of mdFiles) {
     try {
       const content = await readFile(file.path)
-      const title = extractEmbeddingTitle(content, file.id)
+      const title = extractEmbeddingTitle(content, file.stem)
       if (await embedPage(pp, file.id, title, content, cfg, { deferOptimization: true })) {
         indexed++
       }

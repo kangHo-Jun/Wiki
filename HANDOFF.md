@@ -2075,3 +2075,30 @@ R130 히든경첩 수량별 하중과 배치 1건 저장. 원문 제품과 제�
 2. P1은 LanceDB page_id를 프로젝트 상대 경로로 통일하는 작업부터 시작한다. Rust와 TypeScript의 저장·조회·삭제·재색인·RRF 연결을 추적한다. 기존 stem은 유일할 때만 호환하고 동명이면 추측하지 않는다. 기존 DB 전환은 격리 복사본에서만 검증한다.
 3. valid_from, valid_to, updated_at, supersedes의 의미와 날짜 누락 처리, 현재 및 과거 시점 조회 규칙을 정한다. 최신 수정일만으로 사실의 유효성을 판정하지 않는다. 기존 MCP 응답 호환성을 유지한다.
 4. 임시 프로젝트에서 동명 문서, 이동·삭제, 과거·현재 정보 충돌, 긴 문서 동시 검색을 시험한다. Rust와 앱 TypeScript 회귀 결과, 남은 한계와 변경 파일을 이 문서에 기록한다. 별도 요청 없이 전체 스테이징·커밋·푸시하지 않는다.
+
+## 2026-12-18 P1 문서 ID 정규화·시점 지식 관리 구현 및 차세대 TDD·하네스 구축
+
+- **P1-1 문서 식별자 정규화 (상대 경로 기반 `page_id` 전환)**:
+  - `src-tauri/src/commands/vectorstore.rs`: `MAX_PAGE_ID_CHARS`를 512로 확장하고 POSIX 프로젝트 상대 경로(`wiki/.../file.md`)를 허용하되 상위 경로 탐색(`..`), 선행/후행 `/`, 따옴표·제어문자 SQL 인젝션 문자를 차단. 동명 문서 공존 및 개별 삭제 Rust 단위 테스트 추가.
+  - `src/lib/embedding.ts`: `toCanonicalPageId(projectPath, pagePathOrId)` 추가 및 `embedAllPages`의 `pageId`를 프로젝트 상대 경로로 전환(구조 페이지 스킵은 stem 기준 유지). 기존 `src/lib/ingest.ts`(미커밋 보존 대상) 및 `src/lib/wiki-page-delete.ts`가 전달하는 구형 bare stem 호출과 하위 호환 유지.
+  - `src-tauri/src/commands/search/index.rs` & `src-tauri/src/commands/search.rs`: 벡터 검색 ID 매핑과 `apply_rrf_scores`가 정규 상대 경로를 최우선으로 매칭하고, 유일한 구형 stem만 안전하게 폴백(동명 stem은 추측 금지). 동일 문서에 구형/신규 벡터가 혼재하면 정규 경로 점수를 우선 채택해 중복을 제거.
+- **P1-2 시점 기반 지식 관리 (`valid_from`, `valid_to`, `updated_at`, `supersedes`)**:
+  - `src-tauri/src/commands/search/schema.sql` & `src-tauri/src/commands/search/index.rs`: `docs` 테이블에 `supersedes TEXT` 및 `idx_docs_supersedes` 인덱스 추가, 기존 DB에 대한 무중단 `ensure_temporal_columns` 마이그레이션 구현. YAML frontmatter에서 4개 필드를 파싱하고, 파일 `mtime`이 아닌 명시적 시점 규칙(`is_doc_valid_at`, 순환 `supersedes` 방어 포함)으로 현재 기준 및 과거 시점(`as_of`) 검색을 구분.
+  - `src-tauri/src/api_server.rs`, `src/lib/search.ts`, `mcp-server/src/api-client.ts`, `mcp-server/src/index.ts`: `as_of` / `asOf` 파라미터와 4개 시점 메타데이터를 API·앱·MCP 전체 경로에 연결(기존 호출부 및 MCP 응답 포맷 하위 호환 유지).
+- **차세대 2차 지식 발굴 TDD 테스트 키트 & 개발 하네스 구축 (격리 경로)**:
+  - [TDD 키트](outputs/daesan-nextgen-tdd-kit/TDD_SPEC.md): 7개 스위트 22개 적대적·회귀 계약 테스트(`outputs/daesan-nextgen-tdd-kit/run_tdd.py`), 10자 슬라이딩 윈도우 비공개 텍스트 유출 가드, 공개 1차 자료 기반 석고보드 실자료 벤치마크(기존 39.0점 -> 신규 100.0점, +61.0점) 포함.
+  - [개발 하네스](outputs/daesan-nextgen-harness/HARNESS_GUIDE.md): 운영 경로 쓰기 차단 트립와이어(`safety_guard.py`), 격리 샌드박스(`sandbox.py`), 원클릭 통합 러너(`run_harness.py --mode all`) 구축.
+- **검증 결과**:
+  - `python3 -B outputs/daesan-nextgen-harness/run_harness.py --mode all`: 전체 GREEN (`doctor`, `sandbox`, `regression`, `tdd` 22/22 35.2ms, `gypsum` 39.0->100.0점).
+  - TypeScript 타입 검사(`npm run typecheck`), MCP 빌드·테스트(`npm run mcp:build && npm run mcp:test`), 앱 소스 전체 Vitest(`npx vitest run src/ tests/ --exclude='**/*.real-llm.test.ts' --exclude='**/mcp-server/**' --exclude='**/outputs/**' --exclude='**/playwright-tests/**'` -> **106개 파일 1,557개 테스트 전원 통과**), `outputs/daesan-flow-2026-12-17/test_flow_v2.py` 전원 통과.
+  - `npm run test:mocks`: 107 passed / 38 failed (57 failed tests) — 기존 `outputs/` 과거 실험 및 `playwright-tests/` 수집 범위 문제로 P1 회귀 아님 확인.
+  - **미검증 항목 (환경 제약)**: 로컬 Mac PATH에 `cargo`/`rustc`가 없어 Rust 변경분 및 신규 적대적 단위 테스트 5건(`vectorstore.rs` 1건, `search.rs` 4건)은 코드 작성 완료·정적 검토 완료 상태이며 컴파일·실행은 `SKIP` 처리됨. P0에서 보고된 `review_query_defaults_to_unresolved_items` 간헐 실패 역시 `cargo` 부재로 재현 검증 미실시.
+- **P2~P5 차세대 지식 엔진 격리 구현 및 4개 자재군 실자료 E2E 검증 (`outputs/daesan-nextgen-engine/`)**:
+  - `p3_graph_rag.py` (P3): SQLite FTS5 + 7종 타입드 관계(`causes`, `fails_under`, `incompatible_with`, `contradicts`, `supersedes`, `cost_reverses`, `requires_before`) + 시점 필터 + 다중 자재 공통 원리 자동 탐색.
+  - `p4_memory.py` (P4): 단기 기억(`stm_inbox`) -> 검증 후 장기 기억(`ltm_knowledge`) 승격, 중복 차단, 시점 대체(`superseded`), 반증 시 강등(`demoted`) 수명주기 관리.
+  - `p2_p5_pipeline.py` (P2+P5) & `auto_miner.py` & `llm_orchestrator.py`: 공개 1차 자료 전 **9개 자재군 11개 파일(45개 제조사 공식 항목)**을 무하드코딩 자동 파싱 -> SQLite Typed GraphRAG(48노드·71타입드 엣지, 교차 공통 원리 3건 자동 도출) -> 2-모델 교차 오케스트레이터(`ClaudeCliProvider`/`CodexCliProvider` 플러그 지원 + 오프라인 결정론 모드 + HITL 인터럽트 + 예산 상한) -> 원문 인용 대조·과장 차단·10자 유출 가드·6차원 채점 -> 장기 기억 승격까지 End-to-End 자동화. 9개 자재군 45건 평균 **100.0점**(기존 39.0점 대비 **+61.0점**), E2E/적대적 테스트 **8/8 PASS** 및 하네스 `nextgen_e2e` 단계 연동 완료.
+- **제약 준수**: 운영 위키, `raw/sources`, `.llm-wiki`, 앱 설정/대기열, 운영 DB, 기존 미커밋 15개 파일 변경 없음. 스테이징·커밋·푸시 없음.
+
+
+## 2026-12-19 threads-3 조사
+R131 대형 자작합판 접합선 후보 및 보고서 저장. Threads 원문 미확보. 국내 원판 접합 여부와 재단 전 선별 가능 여부 확인 필요.
