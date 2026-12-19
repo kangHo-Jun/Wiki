@@ -139,9 +139,36 @@ class MemoryLedger:
         valid_from: Optional[str] = None,
         valid_to: Optional[str] = None,
         supersedes_ltm_id: Optional[str] = None,
+        approved_content_hash: Optional[str] = None,
     ) -> dict[str, Any]:
+        from semantic_verifier import compute_candidate_content_hash
+
         validate_iso_date(promoted_at, "promoted_at")
         validate_temporal_range(valid_from, valid_to)
+
+        actual_hash = compute_candidate_content_hash(
+            {
+                "material_family": material_family,
+                "title": title,
+                "myth_busted": myth_busted,
+                "verified_insight": verified_insight,
+                "cross_material_principle": cross_material_principle,
+                "evidence": evidence_items,
+                "scope_limit": scope_limit,
+                "action_checklist": action_checklist,
+                "valid_from": valid_from or "",
+                "valid_to": valid_to or "",
+            }
+        )
+        if approved_content_hash is not None and actual_hash != approved_content_hash:
+            self.reject_stm(stm_id, "approval invalidated: content changed after human approval")
+            return {
+                "promoted": False,
+                "reason": "approval_invalidated",
+                "expected_hash": approved_content_hash,
+                "actual_hash": actual_hash,
+            }
+
         fp = _claim_fingerprint(material_family, title, verified_insight)
 
         # Duplicate check against existing active LTM
@@ -188,7 +215,7 @@ class MemoryLedger:
                 ),
             )
             self.conn.execute("UPDATE stm_inbox SET status = 'promoted' WHERE stm_id = ?", (stm_id,))
-        return {"promoted": True, "ltm_id": ltm_id}
+        return {"promoted": True, "ltm_id": ltm_id, "content_hash": actual_hash}
 
     def demote_ltm(self, ltm_id: str, reason: str) -> None:
         """Demote a previously promoted LTM card when counter-evidence invalidates it."""

@@ -264,6 +264,18 @@ def run_autonomous_9family_engine(
       `awaiting_human` and are NOT promoted to LTM (`promoted_ltm_count == 0`).
       Pass an explicit `{item_id: True/False}` mapping to simulate human approval.
     """
+    if human_reviewer_decisions is not None:
+        if not isinstance(human_reviewer_decisions, dict):
+            raise TypeError(
+                f"human_reviewer_decisions must be dict[str, bool], got {type(human_reviewer_decisions).__name__}"
+            )
+        for dec_id, dec_val in human_reviewer_decisions.items():
+            if not isinstance(dec_id, str) or not isinstance(dec_val, bool):
+                raise TypeError(
+                    f"human_reviewer_decisions[{dec_id!r}] must be a strict bool (True/False), "
+                    f"got {type(dec_val).__name__}: {dec_val!r}"
+                )
+
     t0 = time.perf_counter()
     graph = TypedGraphRAGEngine(graph_db_path)
     memory = MemoryLedger(memory_db_path)
@@ -324,17 +336,12 @@ def run_autonomous_9family_engine(
             if not it["principles"]:
                 unassigned_principle_count += 1
             p_labels = " / ".join(p["label"] for p in it["principles"])
-            fact_anchor = it["quotes"][0]
-            grounded_insight = (
-                it["interp"]
-                if fact_anchor in it["interp"]
-                else f"{fact_anchor} 이를 바탕으로 {it['interp']}"
-            )
+            # Keep inference strictly separated from verbatim quotes (no artificial quote prepending)
             candidate = {
                 "material_family": it["family"],
                 "title": f"[{it['item_id']}] {it['title']}",
                 "myth_busted": f"현장 단일 기준 추정 반증: {it['title']}",
-                "verified_insight": grounded_insight,
+                "verified_insight": it["interp"],
                 "cross_material_principle": p_labels,
                 "evidence": [{"source_doc": it["rel_path"], "quote": q} for q in it["quotes"]],
                 "scope_limit": it["limit"],
@@ -366,13 +373,13 @@ def run_autonomous_9family_engine(
                 scores_by_family.setdefault(it["family"], []).append(res.eval_score)
 
                 if human_reviewer_decisions is not None and it["item_id"] in human_reviewer_decisions:
-                    decision = bool(human_reviewer_decisions[it["item_id"]])
+                    decision = human_reviewer_decisions[it["item_id"]]
                     res = orchestrator.resume_human_decision(
                         res,
                         approved=decision,
                         reviewer_note="explicit human review decision",
                     )
-                    if decision:
+                    if decision and orchestrator.assert_approval_valid(res):
                         memory.promote_to_ltm(
                             stm_id=stm_id,
                             ltm_id=f"ltm-{it['item_id'].lower()}",
@@ -388,6 +395,7 @@ def run_autonomous_9family_engine(
                             score_breakdown=res.eval_breakdown,
                             promoted_at=as_of,
                             valid_from="2026-09-22",
+                            approved_content_hash=res.approved_content_hash,
                         )
                     else:
                         memory.reject_stm(stm_id, "; ".join(res.state.hold_reasons))

@@ -1,21 +1,25 @@
-"""Strict Semantic Claim-to-Quote Support & Novelty Verifier (Eliminates the '100-Point Trap').
+"""Strict Semantic Claim-to-Quote Support & Novelty Verifier (P0 Hardened).
 
 Verifies that verbatim quotes do not merely exist in the source document,
-but ACTUALLY support the claim semantically, numerically, and causally:
+but ACTUALLY support the claim semantically, numerically, directionally, and in polarity:
   1. Verbatim Existence: Every quote must exist verbatim in its source_doc.
-  2. Numeric & Unit Grounding: Every concrete number/percentage/unit in the claim
-     (e.g. '83%', '120일', '100mm', '7일') MUST appear in the cited verbatim quotes.
-  3. Directional Claim->Quote Lexical/Concept Support: Core domain nouns & predicates
-     in the claim must have genuine overlap with the cited quotes (blocks unrelated quotes
-     like 'plywood color is brown' -> 'reduces electricity bill by 83%').
-  4. Causal / Performance Overclaim Check: If the claim asserts a specific domain effect
-     (e.g. 전기료/절감/방수/불연/단열/하중/강도/결로/곰팡이/균열), that concept MUST be
-     grounded in the cited quotes (or explicitly negated/scoped in the quote).
-  5. Existing Content Novelty Check: Measures n-gram / Jaccard similarity against existing
-     published articles/LTM cards and flags low-novelty duplicates.
+  2. Exact Numeric & Unit Grounding: Every concrete number+unit in the claim
+     (e.g. '83%', '9.5cm', '83mm', '120일') MUST match an exact token in the cited
+     verbatim quotes (blocks digit-substring smuggling like 83mm vs 183mm and
+     unit-swapping like 9.5cm vs 9.5mm).
+  3. Comparator / Bound Direction Polarity: Blocks lower-bound vs upper-bound
+     reversals (e.g. '12mm 이상' vs '12mm 이하', '최소' vs '최대').
+  4. Negation Polarity Reversal: Blocks affirming a predicate/clause that the cited
+     quote explicitly negates (e.g. '방수 성능을 보장하지 않는다' -> '방수 성능을 보장한다').
+  5. Independent Inference Evaluation: Strips verbatim-quoted substrings if concatenated
+     into the claim so tacked-on unrelated inferences are audited independently.
+  6. Domain/Effect Alignment & Directional Token Support Ratio.
+  7. Existing Content Novelty / Duplicate Gate.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 from typing import Any, Optional
@@ -25,7 +29,7 @@ STOPWORDS = frozenset({
     "구분", "적용", "사용", "현장", "시공", "발주", "자재", "문서", "자료", "원문",
     "통념", "반증", "원리", "한계", "별도", "함께", "단순", "일반", "모든", "실제",
     "가능", "여부", "상태", "방법", "결과", "원인", "주의", "참고", "비교", "대비",
-    "이상", "이하", "대신", "때문", "통해", "위해", "대한", "관한", "따른", "있음",
+    "대신", "때문", "통해", "위해", "대한", "관한", "따른", "있음", "바탕", "이를",
     "없음", "한다", "된다", "있다", "없다", "아니다", "않는다", "해야", "하면", "이다",
     "것이다", "수있다", "그리고", "하지만", "그러나", "또는", "및", "등",
 })
@@ -41,17 +45,66 @@ DOMAIN_EFFECT_GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("도장·접착·보수", ("도장", "프라이머", "스테인", "오일", "접착", "실리콘", "코킹", "플래싱", "절단면", "방부")),
     ("색상·외관", ("색상", "녹색", "무착색", "착색", "갈색", "표면")),
     ("수치·비용절감", ("절감", "줄어든다", "감소", "향상", "증가")),
+    ("물류·운송", ("운송", "항구", "선적", "수입항", "배송")),
 ]
 
 KOREAN_PARTICLE_SUFFIXES = (
     "에서는", "에서도", "에서의", "으로는", "으로도", "부터는", "까지는",
     "에서", "으로", "까지", "부터", "보다", "처럼", "하고", "이며", "이나",
+    "하지", "한다", "된다", "이다",
     "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만",
 )
 
-# Match standalone quantitative numbers/units, excluding alphanumeric model/standard codes like WB2660, GA-231-2025, FD50, G-E01
-NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9-])\d+(?:[.,]\d+)?\s*(?:%|℃|°C|mm|cm|m|kg|g|시간|일|개월|년|원|배|회|쪽|W/m·K)?(?![A-Za-z0-9-])", re.I)
+# Standalone quantitative number + optional unit, excluding alphanumeric model/standard codes
+NUMBER_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9.\-])(\d+(?:[.,]\d+)?)\s*(%|℃|°C|mm|cm|m|kg|g|시간|일|개월|년|원|배|회|쪽|W/m·K)?(?![A-Za-z0-9.\-])",
+    re.I,
+)
 RAW_TOKEN_RE = re.compile(r"[가-힣]{2,}|[a-zA-Z0-9][a-zA-Z0-9._/-]{1,}")
+
+LOWER_BOUND_RE = re.compile(
+    r"(이상|초과|최소|넘어야|보다\s*크|보다\s*큰|보다\s*높|보다\s*긴|보다\s*넓|보다\s*두꺼|>=|≥)"
+)
+UPPER_BOUND_RE = re.compile(
+    r"(이하|미만|최대|이내|넘지|보다\s*작|보다\s*낮|보다\s*짧|보다\s*좁|보다\s*얇|<=|≤)"
+)
+
+NEGATION_RE = re.compile(
+    r"(지\s*않|지\s*못|않는다|않음|않아|않는|안\s*된|안\s*됨|안\s*한다|못한다|못함|"
+    r"불가|부적합|금지|제외|아니다|아니라|아니며|아니라고|없다|없음|없는|"
+    r"미보장|미충족|미확인|비권장|어렵다|할\s*수\s*없|수\s*없다|"
+    r"\bnot\b|\bcannot\b|\bnever\b|\bunsuitable\b|\bprohibited\b)",
+    re.I,
+)
+
+CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?다])\s+|\n+|;\s*")
+
+
+def compute_candidate_content_hash(candidate: dict[str, Any]) -> str:
+    """Canonical SHA-256 hash of a candidate's substantive fields for approval integrity."""
+    canonical = {
+        "material_family": (candidate.get("material_family") or "").strip(),
+        "title": (candidate.get("title") or "").strip(),
+        "myth_busted": (candidate.get("myth_busted") or "").strip(),
+        "verified_insight": (candidate.get("verified_insight") or "").strip(),
+        "cross_material_principle": (candidate.get("cross_material_principle") or "").strip(),
+        "evidence": [
+            {
+                "source_doc": (e.get("source_doc") or "").strip(),
+                "quote": (e.get("quote") or "").strip(),
+            }
+            for e in (candidate.get("evidence") or [])
+            if isinstance(e, dict)
+        ],
+        "scope_limit": (candidate.get("scope_limit") or "").strip(),
+        "action_checklist": [
+            c.strip() for c in (candidate.get("action_checklist") or []) if isinstance(c, str)
+        ],
+        "valid_from": (candidate.get("valid_from") or "").strip(),
+        "valid_to": (candidate.get("valid_to") or "").strip(),
+    }
+    blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _strip_particle(tok: str) -> str:
@@ -80,17 +133,39 @@ def extract_content_tokens(text: str) -> set[str]:
     return tokens
 
 
+def _norm_unit(u: Optional[str]) -> str:
+    if not u:
+        return ""
+    u_clean = u.strip()
+    if u_clean.lower() in {"°c", "℃"}:
+        return "℃"
+    return u_clean.lower()
+
+
+def extract_numeric_unit_spans(text: str) -> list[dict[str, Any]]:
+    """Extract exact (value, unit) occurrences with character offsets."""
+    spans: list[dict[str, Any]] = []
+    for m in NUMBER_UNIT_RE.finditer(text or ""):
+        raw_val = m.group(1).replace(",", "")
+        unit = _norm_unit(m.group(2))
+        if not unit and re.match(r"^(19|20)\d{2}$", raw_val):
+            continue
+        if not unit and re.match(r"^0\d$", raw_val):
+            continue
+        spans.append(
+            {
+                "value": raw_val,
+                "unit": unit,
+                "token": f"{raw_val}{unit}",
+                "start": m.start(),
+                "end": m.end(),
+            }
+        )
+    return spans
+
+
 def extract_numeric_claims(text: str) -> set[str]:
-    nums: set[str] = set()
-    for m in NUMBER_TOKEN_RE.findall(text or ""):
-        cleaned = re.sub(r"\s+", "", m.lower())
-        if re.match(r"^(19|20)\d{2}$", cleaned):
-            continue
-        if re.match(r"^0\d$", cleaned):
-            continue
-        if cleaned:
-            nums.add(cleaned)
-    return nums
+    return {sp["token"] for sp in extract_numeric_unit_spans(text)}
 
 
 def _active_domain_groups(text: str) -> set[str]:
@@ -100,6 +175,98 @@ def _active_domain_groups(text: str) -> set[str]:
         if any(kw in lower for kw in kws):
             active.add(group_name)
     return active
+
+
+def _check_comparator_direction(
+    claim_text: str,
+    combined_quotes: str,
+    claim_spans: list[dict[str, Any]],
+    quote_spans: list[dict[str, Any]],
+) -> list[str]:
+    """Block bound-direction reversals like '12mm 이상' vs '12mm 이하'."""
+    errors: list[str] = []
+    # 1. Per-quantity local window check
+    for csp in claim_spans:
+        c_ctx = claim_text[max(0, csp["start"] - 16) : min(len(claim_text), csp["end"] + 16)]
+        c_low = bool(LOWER_BOUND_RE.search(c_ctx))
+        c_high = bool(UPPER_BOUND_RE.search(c_ctx))
+        if not (c_low ^ c_high):
+            continue
+        matching_q = [
+            qsp for qsp in quote_spans
+            if qsp["value"] == csp["value"] and (not csp["unit"] or qsp["unit"] == csp["unit"])
+        ]
+        if not matching_q:
+            continue
+        q_low_any = False
+        q_high_any = False
+        for qsp in matching_q:
+            q_ctx = combined_quotes[max(0, qsp["start"] - 16) : min(len(combined_quotes), qsp["end"] + 16)]
+            if LOWER_BOUND_RE.search(q_ctx):
+                q_low_any = True
+            if UPPER_BOUND_RE.search(q_ctx):
+                q_high_any = True
+        if c_low and q_high_any and not q_low_any:
+            errors.append(
+                f"comparator direction mismatch on {csp['token']}: claim asserts lower-bound (이상/최소) vs quote upper-bound (이하/최대)"
+            )
+        elif c_high and q_low_any and not q_high_any:
+            errors.append(
+                f"comparator direction mismatch on {csp['token']}: claim asserts upper-bound (이하/최대) vs quote lower-bound (이상/최소)"
+            )
+
+    # 2. Global fallback when both sides use pure opposite bounds
+    if not errors:
+        c_low_g = bool(LOWER_BOUND_RE.search(claim_text))
+        c_high_g = bool(UPPER_BOUND_RE.search(claim_text))
+        q_low_g = bool(LOWER_BOUND_RE.search(combined_quotes))
+        q_high_g = bool(UPPER_BOUND_RE.search(combined_quotes))
+        if (c_low_g and not c_high_g) and (q_high_g and not q_low_g):
+            errors.append("comparator direction mismatch: claim asserts lower-bound vs quote upper-bound")
+        elif (c_high_g and not c_low_g) and (q_low_g and not q_high_g):
+            errors.append("comparator direction mismatch: claim asserts upper-bound vs quote lower-bound")
+    return errors
+
+
+def _check_negation_polarity(claim_text: str, combined_quotes: str) -> list[str]:
+    """Block affirming a clause/predicate that the cited quote explicitly negates."""
+    errors: list[str] = []
+    q_clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(combined_quotes) if len(c.strip()) >= 6]
+    c_clauses = [c.strip() for c in CLAUSE_SPLIT_RE.split(claim_text) if len(c.strip()) >= 6]
+
+    for qc in q_clauses:
+        if not NEGATION_RE.search(qc):
+            continue
+        q_toks = extract_content_tokens(qc)
+        if not q_toks:
+            continue
+        for cc in c_clauses:
+            if NEGATION_RE.search(cc):
+                continue  # Claim also preserves negation
+            c_toks = extract_content_tokens(cc)
+            if not c_toks:
+                continue
+            shared = q_toks & c_toks
+            overlap_c = len(shared) / len(c_toks)
+            if len(shared) >= 2 and overlap_c >= 0.45:
+                errors.append(
+                    f"negation polarity reversal: quote negates '{qc[:45]}' while claim affirms '{cc[:45]}'"
+                )
+                return errors
+    return errors
+
+
+def _strip_embedded_quotes(claim_text: str, verified_quotes: list[str]) -> str:
+    """Remove verbatim quote substrings from claim_text to isolate independent inference."""
+    residual = claim_text
+    for q in sorted(verified_quotes, key=len, reverse=True):
+        q_clean = q.strip().rstrip(".")
+        if len(q_clean) >= 10:
+            residual = residual.replace(q.strip(), " ")
+            residual = residual.replace(q_clean, " ")
+    residual = re.sub(r"이를\s*바탕으로|이에\s*따라|따라서", " ", residual)
+    residual = re.sub(r"\s+", " ", residual).strip(" .,:;-")
+    return residual
 
 
 def compute_novelty_score(
@@ -153,25 +320,47 @@ def verify_claim_quote_support(
 
     combined_quotes = " ".join(verified_quotes)
 
-    # 1. Numeric/unit grounding check
-    claim_nums = extract_numeric_claims(claim_text)
-    quote_nums = extract_numeric_claims(combined_quotes)
-    ungrounded_nums: list[str] = []
-    for num in sorted(claim_nums):
-        digits_only = re.match(r"\d+(?:[.,]\d+)?", num)
-        base = digits_only.group(0) if digits_only else num
-        if num not in quote_nums and base not in combined_quotes:
-            ungrounded_nums.append(num)
-    if ungrounded_nums:
-        fail_reasons.append(f"ungrounded numeric claim(s) not in quotes: {', '.join(ungrounded_nums)}")
+    # Isolate independent inference text if verbatim quotes were prepended/concatenated
+    residual_text = _strip_embedded_quotes(claim_text, verified_quotes)
+    eval_text = residual_text if len(extract_content_tokens(residual_text)) >= 2 else claim_text
 
-    # 2. Domain/effect alignment check
-    claim_domains = _active_domain_groups(claim_text)
+    # 1. Exact numeric & unit grounding check (no substring match, no unit swap)
+    claim_spans = extract_numeric_unit_spans(eval_text)
+    quote_spans = extract_numeric_unit_spans(combined_quotes)
+    quote_exact_pairs = {(sp["value"], sp["unit"]) for sp in quote_spans}
+    quote_values = {sp["value"] for sp in quote_spans}
+
+    ungrounded_nums: list[str] = []
+    for sp in claim_spans:
+        if sp["unit"]:
+            if (sp["value"], sp["unit"]) not in quote_exact_pairs:
+                ungrounded_nums.append(sp["token"])
+        else:
+            if sp["value"] not in quote_values:
+                ungrounded_nums.append(sp["token"])
+    ungrounded_nums = sorted(set(ungrounded_nums))
+    if ungrounded_nums:
+        fail_reasons.append(
+            f"ungrounded numeric/unit claim(s) not in quotes: {', '.join(ungrounded_nums)}"
+        )
+
+    # 2. Comparator / bound direction polarity check (이상 vs 이하, 최소 vs 최대)
+    if verified_quotes:
+        fail_reasons.extend(
+            _check_comparator_direction(eval_text, combined_quotes, claim_spans, quote_spans)
+        )
+
+    # 3. Negation polarity reversal check (보장하지 않는다 -> 보장한다)
+    if verified_quotes:
+        fail_reasons.extend(_check_negation_polarity(eval_text, combined_quotes))
+
+    # 4. Domain/effect alignment check
+    claim_domains = _active_domain_groups(eval_text)
     quote_domains = _active_domain_groups(combined_quotes)
     unsupported_domains = sorted(claim_domains - quote_domains)
     critical_unsupported = [
         d for d in unsupported_domains
-        if d in {"전기·에너지", "화재·난연", "단열·열성능", "수치·비용절감"}
+        if d in {"전기·에너지", "화재·난연", "단열·열성능", "수치·비용절감", "물류·운송"}
     ]
     if critical_unsupported:
         fail_reasons.append(
@@ -182,17 +371,18 @@ def verify_claim_quote_support(
             f"semantic mismatch: claim domains {sorted(claim_domains)} vs quote domains {sorted(quote_domains)}"
         )
 
-    # 3. Directional token support ratio
-    claim_tokens = extract_content_tokens(claim_text)
+    # 5. Directional token support ratio (evaluated on isolated inference text)
+    claim_tokens = extract_content_tokens(eval_text)
     quote_tokens = extract_content_tokens(combined_quotes)
     overlap_tokens = claim_tokens & quote_tokens
     support_ratio = round(len(overlap_tokens) / len(claim_tokens), 3) if claim_tokens else 0.0
-    if len(verified_quotes) > 0 and support_ratio < 0.22:
-        fail_reasons.append(
-            f"insufficient claim-to-quote semantic overlap ({support_ratio:.2f} < 0.22)"
-        )
+    if len(verified_quotes) > 0:
+        if support_ratio < 0.25 or (len(claim_tokens) >= 4 and len(overlap_tokens) < 2):
+            fail_reasons.append(
+                f"insufficient claim-to-quote semantic overlap ({support_ratio:.2f} < 0.25, shared={len(overlap_tokens)})"
+            )
 
-    # 4. Novelty / differentiation check against existing published corpus
+    # 6. Novelty / differentiation check against existing published corpus
     novelty = compute_novelty_score(claim_text, existing_published_texts or [])
     if novelty["is_duplicate"]:
         fail_reasons.append(

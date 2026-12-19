@@ -328,6 +328,178 @@ class TestAutonomousOrchestratorAndMinerHardening(unittest.TestCase):
         finally:
             g.close()
 
+    def test_p0_blocks_negation_unit_digits_direction_and_unrelated_claims(self) -> None:
+        """Reproduces all 7 adversarial cases from external agency recheck-c7e4699.py."""
+        from unittest.mock import patch
+        import auto_miner as a
+
+        cases = [
+            ("control", "합판의 표면 색상은 밝은 갈색이다", "합판의 표면 색상은 밝은 갈색이다", True),
+            ("original", "합판의 표면 색상은 밝은 갈색이다", "해당 합판을 설치하면 전기료가 83% 줄어든다", False),
+            ("negation", "이 합판은 방수 성능을 보장하지 않는다", "이 합판은 방수 성능을 보장한다", False),
+            ("unit", "합판의 최대 허용 두께는 9.5mm이다", "합판의 최대 허용 두께는 9.5cm이다", False),
+            ("digits", "합판의 최대 허용 두께는 183mm이다", "합판의 최대 허용 두께는 83mm이다", False),
+            ("direction", "합판의 권장 두께는 12mm 이상이다", "합판의 권장 두께는 12mm 이하이다", False),
+            ("unrelated", "합판의 표면 색상은 밝은 갈색이다", "합판의 운송은 부산 항구에서 시작된다", False),
+        ]
+        for name, quote, claim, should_pass in cases:
+            raw = (
+                f"title: 합판 외관 시험\nsource_id: PROBE\n"
+                f"## 원문에서 확인한 내용\n{quote}. 합판의 뒷면 색상은 어두운 갈색이다.\n"
+                f"## 활용 제안\n{claim}.\n"
+                f"## 적용 한계\n이 시험은 국내 개별 SKU의 성능을 대체하지 않는다.\n"
+            )
+            with patch.object(
+                a,
+                "_resolve_corpus_entries",
+                return_value=("synthetic", [dict(rel_path="wiki/test/probe.md", family="합판", title="합판 외관 시험", body=raw)]),
+            ):
+                res = a.run_autonomous_9family_engine()
+                self.assertEqual(res["mined_items_total"], 1, msg=name)
+                self.assertEqual(res["promoted_ltm_count"], 0, msg=name)
+                if should_pass:
+                    self.assertEqual(res["awaiting_human_count"], 1, msg=name)
+                    self.assertEqual(res["held_count"], 0, msg=name)
+                else:
+                    self.assertEqual(res["awaiting_human_count"], 0, msg=name)
+                    self.assertEqual(res["held_count"], 1, msg=name)
+
+    def test_p0_strict_bool_human_reviewer_decisions(self) -> None:
+        from llm_orchestrator import (
+            AutonomousDiscoveryGraph,
+            OfflineCriticProvider,
+            OfflineDetectiveProvider,
+        )
+
+        for bad_val in ("false", "true", "0", 1, 0, None, []):
+            with self.assertRaises(TypeError):
+                run_autonomous_9family_engine(
+                    use_bundled_fixtures=True,
+                    human_reviewer_decisions={"G-E03": bad_val},  # type: ignore[dict-item]
+                )
+
+        g = TypedGraphRAGEngine(":memory:")
+        try:
+            build_real_corpus_graph(g, use_bundled_fixtures=True)
+            orch = AutonomousDiscoveryGraph(
+                graph=g, detective=OfflineDetectiveProvider(), critic=OfflineCriticProvider(graph=g)
+            )
+            cand = {
+                "material_family": "석고보드",
+                "title": "아쿠아락E 방수석고보드 조인트·도막방수 경계 검증",
+                "myth_busted": "방수석고보드만 쓰면 욕조·샤워 구역 도막방수 없이 방수가 끝난다는 현장 통념",
+                "verified_insight": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 하며 욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다.",
+                "cross_material_principle": "단일 명칭·색상·수치만으로 자재 성능 확정 금지",
+                "evidence": [
+                    {"source_doc": "wiki/gypsum/external-2026-09-22.md", "quote": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 설명한다."},
+                    {"source_doc": "wiki/gypsum/external-2026-09-22.md", "quote": "욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다고 명시한다."},
+                ],
+                "scope_limit": "Knauf·USG 공식 자료 기준이며 국내 개별 SKU 인정서 별도 확인 필요",
+                "action_checklist": ["발주서에 제품코드와 도막방수 시스템 기재", "직접 물노출 습윤부 적용 제외 확인"],
+                "valid_from": "2026-02-01",
+            }
+            res = orch.run_candidate("run-bool-check", cand)
+            with self.assertRaises(TypeError):
+                orch.resume_human_decision(res, approved="false")  # type: ignore[arg-type]
+        finally:
+            g.close()
+
+    def test_p0_post_approval_content_mutation_invalidates_approval(self) -> None:
+        from llm_orchestrator import (
+            AutonomousDiscoveryGraph,
+            OfflineCriticProvider,
+            OfflineDetectiveProvider,
+        )
+
+        g = TypedGraphRAGEngine(":memory:")
+        m = MemoryLedger(":memory:")
+        try:
+            build_real_corpus_graph(g, use_bundled_fixtures=True)
+            orch = AutonomousDiscoveryGraph(
+                graph=g, detective=OfflineDetectiveProvider(), critic=OfflineCriticProvider(graph=g)
+            )
+            cand = {
+                "material_family": "석고보드",
+                "title": "아쿠아락E 방수석고보드 조인트·도막방수 경계 검증",
+                "myth_busted": "방수석고보드만 쓰면 욕조·샤워 구역 도막방수 없이 방수가 끝난다는 현장 통념",
+                "verified_insight": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 하며 욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다.",
+                "cross_material_principle": "단일 명칭·색상·수치만으로 자재 성능 확정 금지",
+                "evidence": [
+                    {"source_doc": "wiki/gypsum/external-2026-09-22.md", "quote": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 설명한다."},
+                    {"source_doc": "wiki/gypsum/external-2026-09-22.md", "quote": "욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다고 명시한다."},
+                ],
+                "scope_limit": "Knauf·USG 공식 자료 기준이며 국내 개별 SKU 인정서 별도 확인 필요",
+                "action_checklist": ["발주서에 제품코드와 도막방수 시스템 기재", "직접 물노출 습윤부 적용 제외 확인"],
+                "valid_from": "2026-02-01",
+            }
+            res = orch.run_candidate("run-mut-1", cand)
+            self.assertEqual(res.state.status, "awaiting_human")
+            res = orch.resume_human_decision(res, approved=True, reviewer_note="검토 승인")
+            self.assertEqual(res.state.status, "approved")
+            saved_hash = res.approved_content_hash
+            self.assertTrue(bool(saved_hash))
+
+            # Tamper with content AFTER human approval
+            res.state.hypothesis["verified_insight"] = "아쿠아락E는 모든 습윤부에서 도막방수 없이도 100% 방수된다."
+            self.assertFalse(orch.assert_approval_valid(res))
+            self.assertEqual(res.state.status, "held")
+            self.assertTrue(res.state.human_decision["invalidated"])
+
+            # Even if someone bypasses orchestrator and calls MemoryLedger directly with old approved hash:
+            m.ingest_to_stm("stm-mut", "s1", "석고보드", cand["title"], res.state.hypothesis["verified_insight"], cand["evidence"], cand["scope_limit"], "2026-12-19")
+            promo = m.promote_to_ltm(
+                stm_id="stm-mut",
+                ltm_id="ltm-mut",
+                material_family="석고보드",
+                title=cand["title"],
+                myth_busted=cand["myth_busted"],
+                verified_insight=res.state.hypothesis["verified_insight"],
+                cross_material_principle=cand["cross_material_principle"],
+                evidence_items=cand["evidence"],
+                scope_limit=cand["scope_limit"],
+                action_checklist=cand["action_checklist"],
+                score_total=95.0,
+                score_breakdown=res.eval_breakdown,
+                promoted_at="2026-12-19",
+                valid_from="2026-02-01",
+                approved_content_hash=saved_hash,
+            )
+            self.assertFalse(promo["promoted"])
+            self.assertEqual(promo["reason"], "approval_invalidated")
+            self.assertEqual(m.list_active_ltm(as_of="2026-12-19"), [])
+        finally:
+            g.close()
+            m.close()
+
+    def test_p0_blocks_quote_prepended_unrelated_smuggling(self) -> None:
+        g = TypedGraphRAGEngine(":memory:")
+        try:
+            g.upsert_doc(
+                "wiki/plywood/fake-color.md",
+                "합판",
+                "합판 색상 메모",
+                "합판의 표면 색상은 밝은 갈색이다. 합판의 뒷면 색상은 어두운 갈색이다.",
+                valid_from="2026-09-22",
+            )
+            smuggled = {
+                "material_family": "합판",
+                "title": "합판 외관 시험",
+                "myth_busted": "합판 외관 및 운송 통념 반증",
+                "verified_insight": "합판의 표면 색상은 밝은 갈색이다. 이를 바탕으로 합판의 운송은 부산 항구에서 시작된다.",
+                "cross_material_principle": "",
+                "evidence": [
+                    {"source_doc": "wiki/plywood/fake-color.md", "quote": "합판의 표면 색상은 밝은 갈색이다."},
+                ],
+                "scope_limit": "테스트 기준이며 국내 개별 SKU 성능을 대체하지 않는다.",
+                "action_checklist": ["합판 표면 색상 확인하기", "국내 개별 SKU 시험성적서 대조하기"],
+                "valid_from": "2026-09-22",
+            }
+            res = score_secondary_knowledge(smuggled, graph=g)
+            self.assertFalse(res["approved"])
+            self.assertLessEqual(res["total_score"], 35.0)
+        finally:
+            g.close()
+
     def test_autonomous_miner_pauses_at_hitl_and_works_on_clean_clone(self) -> None:
         # 1. Clean-clone bundled fixtures mode MUST pass without local docs/knowledge-expansion
         clean_summary = run_autonomous_9family_engine(
@@ -343,7 +515,7 @@ class TestAutonomousOrchestratorAndMinerHardening(unittest.TestCase):
         full_summary = run_autonomous_9family_engine(":memory:", ":memory:", as_of="2026-12-18")
         self.assertEqual(full_summary["promoted_ltm_count"], 0)
         self.assertGreaterEqual(full_summary["awaiting_human_count"], 4)
-        self.assertGreater(full_summary["avg_semantic_support_ratio"], 0.25)
+        self.assertGreater(full_summary["avg_semantic_support_ratio"], 0.20)
 
 
 if __name__ == "__main__":

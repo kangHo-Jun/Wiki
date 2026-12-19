@@ -133,15 +133,16 @@ def score_secondary_knowledge(
         hold_reasons.append(str(exc))
 
     # Gate 2: Exaggeration guard
-    claim_full = f"{candidate.get('title', '')} {candidate.get('verified_insight', '')}".strip()
+    claim_insight = (candidate.get("verified_insight") or "").strip()
+    claim_full = f"{candidate.get('title', '')} {claim_insight}".strip()
     exag = detect_exaggeration(claim_full)
     if exag:
         hold_reasons.append(exag)
 
-    # Gate 3: Strict Semantic Claim<->Quote Entailment & Novelty Gate
+    # Gate 3: Strict Semantic Claim<->Quote Entailment & Novelty Gate (audit inference independently)
     ev_items = candidate.get("evidence", [])
     sem = verify_claim_quote_support(
-        claim_text=claim_full,
+        claim_text=claim_insight or claim_full,
         evidence_items=ev_items,
         conn=graph.conn,
         existing_published_texts=existing_published_texts,
@@ -404,6 +405,12 @@ def run_p2_p5_pipeline(
     By default (`human_approved_ids=None`), passing candidates are staged in STM as
     `awaiting_human` and are NOT promoted to LTM without explicit human approval.
     """
+    if human_approved_ids is not None:
+        if not isinstance(human_approved_ids, (set, frozenset)) or not all(
+            isinstance(x, str) for x in human_approved_ids
+        ):
+            raise TypeError("human_approved_ids must be a set[str] or frozenset[str]")
+
     graph = TypedGraphRAGEngine(graph_db_path)
     memory = MemoryLedger(memory_db_path)
     try:

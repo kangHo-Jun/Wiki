@@ -2134,3 +2134,42 @@ R131 대형 자작합판 접합선 후보 및 보고서 저장. Threads 원문 �
   3. `search-fts.sqlite`의 거래시점(`recorded_at`) 분리 이중시간 이력 테이블은 미구현.
   4. `outputs/daesan-nextgen-harness/gypsum_benchmark.py`는 독립 석고보드 픽스처 비교(`39.0 -> 100.0`)를 유지 중.
   5. 차세대 엔진(`outputs/daesan-nextgen-engine/`)은 운영 Tauri/MCP 런타임과 분리 유지. 운영 위키·로컬 DB·기존 미커밋 15개 파일 변경 없음, 커밋·푸시 없음.
+
+## c7e4699 독립 재검증
+
+GitHub 원격 HEAD와 로컬 일치. Rust lib 142개 통과·2개 제외, 앱 Vitest 1,557개 통과, 로컬 및 별도 복제본의 엔진 E2E 각 11개 통과. 하네스 전체 6단계 통과(결과 저장만 임시 경로로 지정). 공개 9개 자재군 45건 중 대기 38건·보류 7건·장기 기억 승격 0건·미연결 14건·관계 38개를 재현했다. 평균 90.8점은 심사 통과 38건 기준이다. 기본 대기 정책은 유지하고 운영 연결은 보류한다.
+
+[합성 반례 재현](docs/audits/recheck-c7e4699.py)을 python3 -B로 실행한다. 입력 목록만 교체하며 메모리 DB를 사용한다. 합판 색상에서 전기료 83% 절감 추론은 차단됐다. 부정 반전·단위 변경·숫자 부분 일치·상하한 반전·무관 추론 5건은 모두 검토 대기로 통과했다. 기본 및 불리언 False에서는 승격 0건이나 계약 밖 문자열 "false"는 bool 변환으로 5건 모두 승격됐다. 모델 호출·운영 변경·커밋 없음.
+
+다음 순서는 승인값 엄격 검증과 내용별 승인 바인딩, 인용과 추론 분리 후 수치·단위·부정·경계 검증, 기발행 및 장기 기억 중복 비교다. 검색의 구형 stem 쓰기·삭제와 다단계 대체 이력도 별도 점검한다.
+
+## 2026-12-19 P0 적대적 결함 4건 수정 및 재검증
+
+외부 에이전시 `c7e4699` 재검증(`docs/audits/recheck-c7e4699.py`)에서 지적된 P0 결함 4건을 모두 수정하고 재검증을 완료했다.
+
+### 수정 내역 (P0 4건)
+1. **수치·단위·비교 방향·부정 반전 검증 (`outputs/daesan-nextgen-engine/semantic_verifier.py`)**
+   - 단순 부분문자열 숫자 매칭을 경계 기반 `(수치, 단위)` 스팬 추출(`NUMBER_UNIT_RE`, `extract_numeric_unit_spans`)로 교체해 숫자 부분일치(`183mm -> 83mm`)와 단위 바꿔치기(`9.5mm -> 9.5cm`) 차단.
+   - `_check_comparator_direction()` 추가 및 `STOPWORDS`에서 `이상`/`이하` 제거로 비교 방향 반전(`12mm 이상 -> 12mm 이하`) 차단.
+   - `_check_negation_polarity()` 추가로 부정 원문의 긍정 반전(`보장하지 않는다 -> 보장한다`) 차단.
+   - `_strip_embedded_quotes()` 추가, `"물류·운송"` 도메인 추가, 어휘 지지율 기준 강화(`support_ratio >= 0.25`, 4토큰 이상 주장 시 `overlap >= 2`)로 원문 앞에 인용문을 붙여도 무관 주장(`부산 항구 운송`) 차단.
+2. **인용문과 추론 문장 분리 (`outputs/daesan-nextgen-engine/auto_miner.py`, `p2_p5_pipeline.py`, `public_fixtures.json`)**
+   - `auto_miner.py`에서 `verified_insight` 앞에 `fact_anchor`를 자동 결합하던 로직 제거(`it["interp"]` 단독 검증).
+   - `score_secondary_knowledge()`가 제목 희석 없이 `verified_insight`를 독립 검증하도록 정리.
+3. **사람 승인값 엄격 타입 검사 (`outputs/daesan-nextgen-engine/auto_miner.py`, `llm_orchestrator.py`, `p2_p5_pipeline.py`)**
+   - `bool(human_reviewer_decisions[id])` 제거, `isinstance(v, bool)` 엄격 검사 적용(`"false"`, `1`, `0`, `None` 입력 시 `TypeError` 발생).
+   - `run_p2_p5_pipeline()`의 `human_approved_ids`도 `set[str] | frozenset[str]` 엄격 검사 적용.
+4. **승인 시점 콘텐츠 해시 바인딩 및 변조 무효화 (`semantic_verifier.py`, `llm_orchestrator.py`, `p4_memory.py`, `auto_miner.py`)**
+   - 핵심 필드 기준 정규 SHA-256 `compute_candidate_content_hash()` 도입.
+   - `resume_human_decision()` 시점 해시 기록 + `assert_approval_valid()` + `p4_memory.promote_to_ltm(approved_content_hash=...)` 이중 검증으로 승인 이후 내용 변조 시 자동 무효화(`held`, `approval_invalidated`) 및 LTM 승격 차단.
+
+### 재검증 결과
+- `python3 -B docs/audits/recheck-c7e4699.py`: **7/7 통과** (`control`만 `pending=1, score=80.0, active=0`; `original`/`negation`/`unit`/`digits`/`direction`/`unrelated` 6종 전부 `pending=0, held=1, score=0.0, active=0`; 7종 모두 `string false -> rejected`).
+- `python3 -B outputs/daesan-nextgen-engine/test_nextgen_e2e.py`: **15/15 통과** (신규 P0 회귀 테스트 4건 포함).
+- `/tmp` 클린 클론 격리 실행(`docs/knowledge-expansion/` 미포함): **15/15 통과**.
+- `python3 -B outputs/daesan-nextgen-harness/run_harness.py --mode all`: **ALL GREEN (ZERO SKIP)** (`doctor`, `sandbox`, `regression`[TS/Vitest/MCP/FlowV2/Rust], `tdd` 22/22, `gypsum`, `nextgen_e2e` 15/15).
+- 로컬 9개 자재군 정직 재실행(`auto_miner.py`): 분석 45건 중 사람 검토 대기 **9건**(평균 87.6점), 보류 **36건**, 자동 LTM 등록 **0건**, 공통 원리 미연결 14건. 인용문 앞붙이기 편법 제거로 원문과 어휘 지지가 부족한 편집성 메모가 정직하게 보류됨.
+
+### 남은 한계 (P1/P2 과제)
+- 결정론적 오프라인 검증기는 깊은 패러프레이즈 의미를 완전히 포착하지 못함(로컬 36건 보류 원인) -> P1 라이브 `Codex` 가설 발굴 + `Claude` 적대적 반박 연결 필요.
+- 기발행 블로그 코퍼스 및 영구 LTM DB 중복 비교(P1-5), 비사전정의 신규 공통 원리 발굴(P1-7), 검색 구형 stem 쓰기·삭제 및 다단계 대체 이력은 P1 후속 과제로 유지.

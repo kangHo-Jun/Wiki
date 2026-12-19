@@ -33,16 +33,20 @@ for p in (str(ENGINE_DIR), str(TDD_KIT_DIR), str(HARNESS_DIR)):
 from contracts import AgentBudget, AgentState, assert_no_private_leak_fullspan  # noqa: E402
 from p2_p5_pipeline import score_secondary_knowledge  # noqa: E402
 from p3_graph_rag import TypedGraphRAGEngine  # noqa: E402
+from semantic_verifier import compute_candidate_content_hash  # noqa: E402
 
 HARD_REJECT_KEYWORDS = (
     "private text leak",
     "exaggeration",
     "ungrounded quote",
     "ungrounded numeric",
+    "comparator direction mismatch",
+    "negation polarity reversal",
     "unsupported domain",
     "semantic mismatch",
     "insufficient claim-to-quote",
     "duplicate/low-novelty",
+    "approval invalidated",
 )
 
 
@@ -166,6 +170,8 @@ class OrchestratorResult:
     eval_score: float = 0.0
     eval_breakdown: dict[str, float] = field(default_factory=dict)
     semantic_audit: dict[str, Any] = field(default_factory=dict)
+    reviewed_content_hash: str = ""
+    approved_content_hash: str = ""
 
 
 class AutonomousDiscoveryGraph:
@@ -260,6 +266,7 @@ class AutonomousDiscoveryGraph:
                     eval_score=hard_eval["total_score"],
                     eval_breakdown=hard_eval["breakdown"],
                     semantic_audit=hard_eval["semantic_audit"],
+                    reviewed_content_hash=compute_candidate_content_hash(hyp),
                 )
 
             state.hold_reasons = list(dict.fromkeys(hard_eval["hold_reasons"] + critique.get("issues", [])))
@@ -281,12 +288,68 @@ class AutonomousDiscoveryGraph:
         state.trace.append("node:max_loops_held")
         return OrchestratorResult(state=state)
 
-    def resume_human_decision(self, res: OrchestratorResult, approved: bool, reviewer_note: str = "") -> OrchestratorResult:
+    def resume_human_decision(
+        self,
+        res: OrchestratorResult,
+        approved: bool,
+        reviewer_note: str = "",
+        expected_content_hash: Optional[str] = None,
+    ) -> OrchestratorResult:
+        if not isinstance(approved, bool):
+            raise TypeError(
+                f"approved must be a strict bool (True/False), got {type(approved).__name__}: {approved!r}"
+            )
         if res.state.status != "awaiting_human":
             raise ValueError(f"cannot resume from status {res.state.status!r}")
-        res.state.human_decision = {"approved": approved, "note": reviewer_note}
+        current_hash = compute_candidate_content_hash(res.state.hypothesis or {})
+        if res.reviewed_content_hash and current_hash != res.reviewed_content_hash:
+            res.state.status = "held"
+            res.state.human_decision = {
+                "approved": False,
+                "invalidated": True,
+                "note": "content mutated before human decision",
+            }
+            res.state.hold_reasons.append("approval invalidated: candidate content mutated after evaluation")
+            res.state.trace.append("node:approval_invalidated")
+            return res
+        if expected_content_hash is not None and current_hash != expected_content_hash:
+            res.state.status = "held"
+            res.state.human_decision = {
+                "approved": False,
+                "invalidated": True,
+                "note": "expected content hash mismatch",
+            }
+            res.state.hold_reasons.append("approval invalidated: expected content hash mismatch")
+            res.state.trace.append("node:approval_invalidated")
+            return res
+
+        res.state.human_decision = {
+            "approved": approved,
+            "note": reviewer_note,
+            "content_hash": current_hash,
+            "invalidated": False,
+        }
+        res.approved_content_hash = current_hash if approved else ""
         res.state.status = "approved" if approved else "held"
         res.state.trace.append(f"node:human_{res.state.status}")
         if not approved:
             res.state.hold_reasons.append(f"human rejected: {reviewer_note}")
         return res
+
+    def assert_approval_valid(self, res: OrchestratorResult) -> bool:
+        """Verify that an approved candidate has NOT been mutated after human approval."""
+        if res.state.status != "approved" or not res.approved_content_hash:
+            return False
+        current_hash = compute_candidate_content_hash(res.state.hypothesis or {})
+        if current_hash != res.approved_content_hash:
+            res.state.status = "held"
+            if isinstance(res.state.human_decision, dict):
+                res.state.human_decision["approved"] = False
+                res.state.human_decision["invalidated"] = True
+            res.approved_content_hash = ""
+            res.state.hold_reasons.append(
+                "approval invalidated: candidate content changed after human approval"
+            )
+            res.state.trace.append("node:post_approval_invalidated")
+            return False
+        return True
