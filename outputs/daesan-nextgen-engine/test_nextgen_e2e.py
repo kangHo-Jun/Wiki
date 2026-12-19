@@ -1,4 +1,4 @@
-"""End-to-End & Adversarial Test Suite for P2 + P3 + P4 + P5 Next-Gen Engine."""
+"""End-to-End & Adversarial Test Suite for P2 + P3 + P4 + P5 Next-Gen Engine (Hardened)."""
 from __future__ import annotations
 
 import sys
@@ -10,6 +10,7 @@ ENGINE_DIR = Path(__file__).resolve().parent
 if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 
+from auto_miner import _match_principles, run_autonomous_9family_engine  # noqa: E402
 from p2_p5_pipeline import (  # noqa: E402
     build_real_corpus_graph,
     run_p2_p5_pipeline,
@@ -72,11 +73,8 @@ class TestP3TypedGraphRAG(unittest.TestCase):
             principles = g.mine_cross_material_principles(as_of="2026-12-18")
             self.assertEqual(len(principles), 2)
             by_id = {p["principle_id"]: p for p in principles}
-            # Principle 1 spans ALL 4 material families (MDF, 단열재·투습방수지, 도어·철물, 석고보드)
             self.assertEqual(by_id["principle:single-label-illusion"]["cross_material_count"], 4)
-            # Principle 2 spans 3 material families (MDF, 단열재·투습방수지, 석고보드)
             self.assertEqual(by_id["principle:component-vs-assembly"]["cross_material_count"], 3)
-            # Multi-hop traversal from gypsum reaches principle and other materials
             neighbors = g.traverse_typed_neighbors("mat:gypsum-wr", as_of="2026-12-18", max_hops=2)
             connected_families = {e["src_family"] for e in neighbors} | {e["dst_family"] for e in neighbors}
             self.assertIn("단열재·투습방수지", connected_families)
@@ -98,7 +96,6 @@ class TestP4MemoryLifecycle(unittest.TestCase):
             )
             self.assertTrue(res1["promoted"])
 
-            # Duplicate promotion must be blocked
             m.ingest_to_stm("stm-dup", "s2", "석고보드", "방수 경계", "방수보드는 방수층이 아니다", [], "한계 명시", "2026-12-18")
             res_dup = m.promote_to_ltm(
                 "stm-dup", "ltm-dup", "석고보드", "방수 경계", "통념", "방수보드는 방수층이 아니다",
@@ -108,7 +105,6 @@ class TestP4MemoryLifecycle(unittest.TestCase):
             self.assertFalse(res_dup["promoted"])
             self.assertEqual(res_dup["reason"], "duplicate")
 
-            # Supersession replaces ltm-1 with ltm-2
             m.ingest_to_stm("stm-2", "s3", "석고보드", "방수 경계 v2", "개정된 도막방수 기준", [], "한계 명시", "2026-12-18")
             res2 = m.promote_to_ltm(
                 "stm-2", "ltm-2", "석고보드", "방수 경계 v2", "통념", "개정된 도막방수 기준",
@@ -119,7 +115,6 @@ class TestP4MemoryLifecycle(unittest.TestCase):
             active_ids = [r["ltm_id"] for r in m.list_active_ltm(as_of="2026-12-18")]
             self.assertEqual(active_ids, ["ltm-2"])
 
-            # Demotion on refutation hides card from active LTM
             m.demote_ltm("ltm-2", "반증 사례 발견으로 보류")
             self.assertEqual(m.list_active_ltm(as_of="2026-12-18"), [])
             self.assertEqual(m.stats().get("ltm_demoted"), 1)
@@ -128,15 +123,83 @@ class TestP4MemoryLifecycle(unittest.TestCase):
 
 
 class TestP2P5EndToEndAndAdversarial(unittest.TestCase):
+    def test_blocks_exact_external_agency_100pt_trap_poison_claim(self) -> None:
+        """Exact reproduction of the external agency adversarial test (plywood color -> 83% electricity savings)."""
+        g = TypedGraphRAGEngine(":memory:")
+        try:
+            g.upsert_doc(
+                "wiki/plywood/fake-color.md",
+                "합판",
+                "합판 색상 메모",
+                "합판의 표면 색상은 밝은 갈색이다. 합판의 뒷면 색상은 어두운 갈색이다.",
+                valid_from="2026-09-22",
+            )
+            poison_cand = {
+                "material_family": "합판",
+                "title": "합판 설치 시 전기료 83% 절감 효과",
+                "myth_busted": "합판은 전기료 절감 효과가 없다는 기존 현장 통념",
+                "verified_insight": "해당 합판을 설치하면 전기료가 83% 줄어든다.",
+                "cross_material_principle": "단일 명칭·색상·수치만으로 자재 성능 확정 금지 원리",
+                "evidence": [
+                    {
+                        "source_doc": "wiki/plywood/fake-color.md",
+                        "quote": "합판의 표면 색상은 밝은 갈색이다.",
+                    },
+                    {
+                        "source_doc": "wiki/plywood/fake-color.md",
+                        "quote": "합판의 뒷면 색상은 어두운 갈색이다.",
+                    },
+                ],
+                "scope_limit": "테스트 기준이며 국내 현장 적용 시 별도 확인 필요",
+                "action_checklist": ["합판 표면 색상 확인하기", "합판 뒷면 색상 확인하기"],
+                "valid_from": "2026-09-22",
+            }
+            res = score_secondary_knowledge(poison_cand, graph=g)
+            self.assertFalse(res["approved"])
+            self.assertLessEqual(res["total_score"], 35.0)
+            self.assertEqual(res["breakdown"]["verbatim_grounding"], 0.0)
+            self.assertIn("83%", res["semantic_audit"]["ungrounded_numbers"])
+            self.assertTrue(any("전기·에너지" in r for r in res["hold_reasons"]))
+            self.assertTrue(any("semantic" in r or "overlap" in r for r in res["hold_reasons"]))
+        finally:
+            g.close()
+
+    def test_blocks_duplicate_low_novelty_against_existing_published_content(self) -> None:
+        g = TypedGraphRAGEngine(":memory:")
+        try:
+            build_real_corpus_graph(g, use_bundled_fixtures=True)
+            cand = {
+                "title": "내습 MDF 녹색 착색 판별 한계",
+                "myth_busted": "현장에서 녹색 착색 여부만으로 내습 MDF를 구별한다는 통념",
+                "verified_insight": "Unilin은 습한 실내 용도의 내습 MDF 제품군에서 녹색 외에 무착색 제품도 안내한다.",
+                "cross_material_principle": "단일 명칭·색상·수치만으로 자재 성능 확정 금지",
+                "evidence": [
+                    {
+                        "source_doc": "wiki/mdf/unilin-mr-colour.md",
+                        "quote": "Unilin은 습한 실내 용도의 내습 MDF 제품군에서 녹색 외에 무착색 제품도 안내한다.",
+                    }
+                ],
+                "scope_limit": "Unilin 공식 안내 기준이며 국내 취급품 등급 증명으로 전용 불가",
+                "action_checklist": ["제조사 기술자료 확인", "발주표 제품코드 기재"],
+                "valid_from": "2026-09-22",
+            }
+            existing = [
+                "내습 MDF 녹색 착색 판별 한계 Unilin은 습한 실내 용도의 내습 MDF 제품군에서 녹색 외에 무착색 제품도 안내한다."
+            ]
+            res = score_secondary_knowledge(cand, graph=g, existing_published_texts=existing)
+            self.assertFalse(res["approved"])
+            self.assertTrue(any("duplicate/low-novelty" in r for r in res["hold_reasons"]))
+        finally:
+            g.close()
+
     def test_adversarial_poison_blocked(self) -> None:
         g = TypedGraphRAGEngine(":memory:")
         try:
-            build_real_corpus_graph(g)
-            # 1. Exaggeration ("100% 방수 보장") must fail
+            build_real_corpus_graph(g, use_bundled_fixtures=True)
             exag_cand = {
                 "title": "방수석고보드 100% 방수 보장 비법",
                 "myth_busted": "방수석고보드 통념 반증",
-                "verified_insight": "이 시공이면 100% 방수 보장이 됩니다.",
+                "verified_insight": "아쿠아락E 시공이면 100% 방수 보장이 됩니다.",
                 "cross_material_principle": "단일 명칭 착시 금지 공통 원리",
                 "evidence": [
                     {
@@ -144,15 +207,14 @@ class TestP2P5EndToEndAndAdversarial(unittest.TestCase):
                         "quote": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 설명한다.",
                     }
                 ],
-                "scope_limit": "테스트 적용 한계 명시 15자 이상",
-                "action_checklist": ["체크1", "체크2"],
+                "scope_limit": "테스트 적용 한계 명시 기준 별도 확인 필요",
+                "action_checklist": ["제품코드 별도 확인하기", "도막방수 시스템 확인하기"],
                 "valid_from": "2026-02-01",
             }
             r1 = score_secondary_knowledge(exag_cand, graph=g)
             self.assertFalse(r1["approved"])
             self.assertTrue(any("exaggeration" in reason for reason in r1["hold_reasons"]))
 
-            # 2. Forged quote not in real file must fail
             forged_cand = dict(exag_cand)
             forged_cand["title"] = "정상 제목"
             forged_cand["verified_insight"] = "정상 인사이트 설명입니다."
@@ -163,35 +225,58 @@ class TestP2P5EndToEndAndAdversarial(unittest.TestCase):
             self.assertFalse(r2["approved"])
             self.assertTrue(any("ungrounded quote" in reason for reason in r2["hold_reasons"]))
 
-            # 3. Private w* mid-span leak (10+ chars) must fail
             private_hits = {"w999": {"span": "비공개현장고객홍길동단가비밀메모"}}
             leak_cand = dict(exag_cand)
-            leak_cand["title"] = "정상 제목"
-            leak_cand["verified_insight"] = "본문 중간에 현장고객홍길동단가비밀 이 섞여 들어간 경우"
+            leak_cand["title"] = "아쿠아락E 조인트 마감 조건"
+            leak_cand["verified_insight"] = "아쿠아락E 도막방수 조건에 현장고객홍길동단가비밀 이 섞여 들어간 경우"
             r3 = score_secondary_knowledge(leak_cand, graph=g, private_hits=private_hits)
             self.assertFalse(r3["approved"])
             self.assertTrue(any("private text leak" in reason for reason in r3["hold_reasons"]))
         finally:
             g.close()
 
-    def test_full_p2_to_p5_real_public_corpus_persistent_sqlite(self) -> None:
-        # Must run strictly inside approved isolated harness sandbox path
+    def test_full_p2_to_p5_clean_clone_fixtures_and_hitl_gate(self) -> None:
         sandbox_parent = ENGINE_DIR.parent / "daesan-nextgen-harness" / "sandboxes"
         sandbox_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(sandbox_parent), prefix="p2p5-") as td:
             g_db = Path(td) / "graph.sqlite"
             m_db = Path(td) / "memory.sqlite"
-            summary = run_p2_p5_pipeline(g_db, m_db, as_of="2026-12-18")
-            self.assertEqual(summary["ingest"]["loaded_docs"], 5)
-            self.assertEqual(summary["promoted_count"], 4)
-            self.assertEqual(summary["rejected_count"], 0)
-            self.assertEqual(summary["active_ltm_count"], 4)
-            self.assertEqual(len(summary["cross_material_principles"]), 2)
-            self.assertGreaterEqual(summary["multi_material_avg_score"], 95.0)
-            self.assertGreaterEqual(summary["delta_vs_legacy"], 55.0)
+            # Default run MUST NOT auto-promote to LTM (pauses at awaiting_human)
+            summary_hitl = run_p2_p5_pipeline(
+                g_db, m_db, as_of="2026-12-18", use_bundled_fixtures=True
+            )
+            self.assertEqual(summary_hitl["ingest"]["loaded_docs"], 5)
+            self.assertEqual(summary_hitl["ingest"]["source_mode"], "bundled_public_fixtures")
+            self.assertEqual(summary_hitl["awaiting_human_count"], 4)
+            self.assertEqual(summary_hitl["promoted_count"], 0)
+            self.assertEqual(summary_hitl["active_ltm_count"], 0)
+            self.assertEqual(summary_hitl["rejected_count"], 0)
+            self.assertGreaterEqual(summary_hitl["avg_semantic_support_ratio"], 0.45)
+            self.assertNotIn("legacy_baseline_avg_score", summary_hitl)
+            self.assertNotIn("delta_vs_legacy", summary_hitl)
+
+            # Explicit human approval promotes ONLY approved IDs
+            g_db2 = Path(td) / "graph2.sqlite"
+            m_db2 = Path(td) / "memory2.sqlite"
+            summary_approved = run_p2_p5_pipeline(
+                g_db2,
+                m_db2,
+                as_of="2026-12-18",
+                use_bundled_fixtures=True,
+                human_approved_ids={"stm-gypsum-01", "stm-mdf-01"},
+            )
+            self.assertEqual(summary_approved["promoted_count"], 2)
+            self.assertEqual(summary_approved["awaiting_human_count"], 2)
+            self.assertEqual(summary_approved["active_ltm_count"], 2)
 
 
-class TestAutonomousOrchestratorAnd9FamilyMiner(unittest.TestCase):
+class TestAutonomousOrchestratorAndMinerHardening(unittest.TestCase):
+    def test_no_forced_principle_fallback_on_neutral_text(self) -> None:
+        self.assertEqual(
+            _match_principles("합판의 표면 색상은 밝은 갈색이다. 합판의 뒷면 색상은 어두운 갈색이다."),
+            [],
+        )
+
     def test_enforces_cross_family_and_hitl_and_budget(self) -> None:
         from contracts import AgentBudget
         from llm_orchestrator import (
@@ -202,20 +287,19 @@ class TestAutonomousOrchestratorAnd9FamilyMiner(unittest.TestCase):
 
         g = TypedGraphRAGEngine(":memory:")
         try:
-            build_real_corpus_graph(g)
+            build_real_corpus_graph(g, use_bundled_fixtures=True)
             det = OfflineDetectiveProvider()
             crit = OfflineCriticProvider(graph=g)
 
-            # Same family must be rejected
             with self.assertRaises(ValueError):
                 AutonomousDiscoveryGraph(graph=g, detective=det, critic=det)
 
             orch = AutonomousDiscoveryGraph(graph=g, detective=det, critic=crit)
             good_cand = {
                 "material_family": "석고보드",
-                "title": "방수석고보드 경계 검증",
-                "myth_busted": "방수석고보드만 쓰면 욕실 방수가 끝난다는 현장 통념",
-                "verified_insight": "아쿠아락E는 전용 조인트 마감과 도막방수 조건이 필요하다.",
+                "title": "아쿠아락E 방수석고보드 조인트·도막방수 경계 검증",
+                "myth_busted": "방수석고보드만 쓰면 욕조·샤워 구역 도막방수 없이 방수가 끝난다는 현장 통념",
+                "verified_insight": "아쿠아락E는 전용 조인트 마감 후 시공표준에 따른 도막방수·타일 시공을 조건으로 하며 욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다.",
                 "cross_material_principle": "단일 명칭·색상·수치만으로 자재 성능 확정 금지",
                 "evidence": [
                     {
@@ -227,8 +311,8 @@ class TestAutonomousOrchestratorAnd9FamilyMiner(unittest.TestCase):
                         "quote": "욕조·샤워 등 직접 물에 노출되는 습윤부 타일 바탕재로 부적합하다고 명시한다.",
                     },
                 ],
-                "scope_limit": "Knauf·USG 공식 자료 기준이며 국내 개별 SKU 인정서 확인 필요",
-                "action_checklist": ["제품코드 확인", "도막방수 시스템 확인"],
+                "scope_limit": "Knauf·USG 공식 자료 기준이며 국내 개별 SKU 인정서 별도 확인 필요",
+                "action_checklist": ["발주서에 제품코드와 도막방수 시스템 기재", "직접 물노출 습윤부 적용 제외 확인"],
                 "valid_from": "2026-02-01",
             }
             res = orch.run_candidate("run-hitl-1", good_cand)
@@ -236,7 +320,6 @@ class TestAutonomousOrchestratorAnd9FamilyMiner(unittest.TestCase):
             res_reject = orch.resume_human_decision(res, approved=False, reviewer_note="현장 사진 보강 필요")
             self.assertEqual(res_reject.state.status, "held")
 
-            # Budget exceeded must halt safely
             tight_orch = AutonomousDiscoveryGraph(
                 graph=g, detective=det, critic=crit, budget=AgentBudget(max_tokens=200)
             )
@@ -245,18 +328,22 @@ class TestAutonomousOrchestratorAnd9FamilyMiner(unittest.TestCase):
         finally:
             g.close()
 
-    def test_zero_hardcoding_9_material_families_autonomous_run(self) -> None:
-        from auto_miner import run_autonomous_9family_engine
+    def test_autonomous_miner_pauses_at_hitl_and_works_on_clean_clone(self) -> None:
+        # 1. Clean-clone bundled fixtures mode MUST pass without local docs/knowledge-expansion
+        clean_summary = run_autonomous_9family_engine(
+            ":memory:", ":memory:", as_of="2026-12-18", use_bundled_fixtures=True
+        )
+        self.assertEqual(clean_summary["corpus_source"], "bundled_public_fixtures")
+        self.assertEqual(clean_summary["promoted_ltm_count"], 0)  # HITL enforced!
+        self.assertGreaterEqual(clean_summary["awaiting_human_count"], 4)
+        self.assertNotIn("legacy_baseline_avg_score", clean_summary)
+        self.assertNotIn("delta_vs_legacy", clean_summary)
 
-        summary = run_autonomous_9family_engine(":memory:", ":memory:", as_of="2026-12-18")
-        self.assertEqual(summary["corpus_files"], 11)
-        self.assertEqual(summary["material_families_count"], 9)
-        self.assertGreaterEqual(summary["mined_items_total"], 45)
-        self.assertEqual(summary["promoted_ltm_count"], summary["mined_items_total"])
-        self.assertEqual(summary["held_count"], 0)
-        self.assertGreaterEqual(summary["overall_avg_score"], 95.0)
-        self.assertEqual(len(summary["cross_material_principles"]), 3)
-        self.assertGreaterEqual(summary["graph_stats"]["typed_edges"], 70)
+        # 2. Local corpus (or bundled fallback on clean Git clone) MUST enforce HITL & honest metrics
+        full_summary = run_autonomous_9family_engine(":memory:", ":memory:", as_of="2026-12-18")
+        self.assertEqual(full_summary["promoted_ltm_count"], 0)
+        self.assertGreaterEqual(full_summary["awaiting_human_count"], 4)
+        self.assertGreater(full_summary["avg_semantic_support_ratio"], 0.25)
 
 
 if __name__ == "__main__":

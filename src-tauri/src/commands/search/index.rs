@@ -101,6 +101,25 @@ fn parse_frontmatter_meta(body: &str) -> FrontmatterMeta {
     meta
 }
 
+/// Return current UTC calendar date as `YYYY-MM-DD` using stdlib only.
+fn today_iso_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Safely upgrade pre-P1 SQLite FTS databases in place without losing rows.
 pub(super) fn ensure_temporal_columns(db: &Connection) -> rusqlite::Result<()> {
     let mut has_supersedes = false;
@@ -116,6 +135,10 @@ pub(super) fn ensure_temporal_columns(db: &Connection) -> rusqlite::Result<()> {
     }
     if !has_supersedes {
         db.execute("ALTER TABLE docs ADD COLUMN supersedes TEXT", [])?;
+        // Ensure external-content FTS5 index is synchronized before touching docs rows,
+        // then force frontmatter re-parse for legacy P0 rows on the next sync.
+        let _ = db.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", []);
+        db.execute("UPDATE docs SET mtime_ns = -1", [])?;
     }
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_docs_supersedes ON docs(supersedes)",
@@ -321,11 +344,18 @@ pub(super) fn search_fts(
     as_of: Option<&str>,
     vectors: &mut Vec<PageVectorResult>,
 ) -> IndexResult<(Vec<ProjectSearchResult>, Ranks)> {
-    if let Some(date) = as_of {
-        if !is_valid_iso_date(date) {
-            return Err(format!("as_of must be YYYY-MM-DD, got {date}").into());
+    // Default (None) filters by today's date so expired/superseded docs do not leak.
+    // Pass Some("all") to explicitly bypass temporal filtering.
+    let effective_as_of: Option<String> = match as_of {
+        Some(raw) if raw.eq_ignore_ascii_case("all") => None,
+        Some(date) => {
+            if !is_valid_iso_date(date) {
+                return Err(format!("as_of must be YYYY-MM-DD or 'all', got {date}").into());
+            }
+            Some(date.to_string())
         }
-    }
+        None => Some(today_iso_date()),
+    };
     let root = Path::new(project);
     if !root.join("wiki").try_exists()? {
         vectors.clear();
@@ -336,6 +366,7 @@ pub(super) fn search_fts(
     let mut db = Connection::open(dir.join("search-fts.sqlite"))?;
     db.busy_timeout(Duration::from_secs(30))?;
     db.execute_batch(include_str!("schema.sql"))?;
+    ensure_temporal_columns(&db)?;
     sync_fts_index(&mut db, project)?;
     let tx = db.transaction()?;
     let phrase = trim_query_punctuation(&query.to_lowercase());
@@ -369,7 +400,7 @@ pub(super) fn search_fts(
             let rel: String = row.get(0)?;
             let vf: Option<String> = row.get(2)?;
             let vt: Option<String> = row.get(3)?;
-            if let Some(date) = as_of {
+            if let Some(date) = effective_as_of.as_deref() {
                 let mut visited = BTreeSet::new();
                 if !is_doc_valid_at(&tx, &rel, vf.as_deref(), vt.as_deref(), date, &mut visited)? {
                     continue;
@@ -414,7 +445,7 @@ pub(super) fn search_fts(
         let Some((path, vf, vt)) = match_row else {
             continue;
         };
-        if let Some(date) = as_of {
+        if let Some(date) = effective_as_of.as_deref() {
             let mut visited = BTreeSet::new();
             if !is_doc_valid_at(&tx, &path, vf.as_deref(), vt.as_deref(), date, &mut visited)? {
                 continue;

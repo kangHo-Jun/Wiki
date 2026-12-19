@@ -216,12 +216,13 @@ def stage_nextgen_e2e() -> dict[str, Any]:
     total = result.testsRun
     failed = len(result.failures) + len(result.errors)
     return {
-        "passed": result.wasSuccessful() and pipeline_summary["promoted_count"] >= 4,
+        "passed": result.wasSuccessful() and pipeline_summary["awaiting_human_count"] >= 4 and pipeline_summary["promoted_count"] == 0,
         "passed_count": total - failed,
         "total_count": total,
         "elapsed_ms": elapsed_ms,
         "multi_material_avg": pipeline_summary["multi_material_avg_score"],
-        "delta_vs_legacy": pipeline_summary["delta_vs_legacy"],
+        "avg_semantic_support_ratio": pipeline_summary["avg_semantic_support_ratio"],
+        "awaiting_human_count": pipeline_summary["awaiting_human_count"],
         "cross_material_principles": len(pipeline_summary["cross_material_principles"]),
         "material_families": pipeline_summary["ingest"]["graph_stats"]["material_families"],
         "failures": [str(f[0]) for f in result.failures] + [str(e[0]) for e in result.errors],

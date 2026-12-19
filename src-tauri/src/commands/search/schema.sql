@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS docs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_docs_stem ON docs(stem);
-CREATE INDEX IF NOT EXISTS idx_docs_supersedes ON docs(supersedes);
 
 -- Keep the metadata scan off the pages containing Markdown bodies.
 CREATE INDEX IF NOT EXISTS idx_docs_snapshot ON docs(rel_path, mtime_ns, size_bytes);

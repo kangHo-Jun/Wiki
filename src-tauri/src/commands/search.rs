@@ -1631,6 +1631,136 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn upgrades_legacy_p0_fts_db_without_supersedes_column_in_place() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-old.md",
+            "---\ntitle: 구단가\nvalid_from: 2024-01-01\nvalid_to: 2024-12-31\n---\n\n석고보드 구단가 3,500원",
+        );
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-new.md",
+            "---\ntitle: 신단가\nvalid_from: 2025-01-01\nsupersedes: wiki/pricing/gypsum-old.md\n---\n\n석고보드 신단가 4,200원",
+        );
+
+        let db_dir = root.join(".llm-wiki");
+        fs::create_dir_all(&db_dir).unwrap();
+        {
+            let db = rusqlite::Connection::open(db_dir.join("search-fts.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE docs (
+                    rel_path TEXT PRIMARY KEY,
+                    stem TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    page_type TEXT NOT NULL DEFAULT '',
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    valid_from TEXT,
+                    valid_to TEXT,
+                    updated_at TEXT,
+                    body TEXT NOT NULL,
+                    terms_2gram TEXT NOT NULL
+                );
+                CREATE INDEX idx_docs_stem ON docs(stem);
+                CREATE INDEX idx_docs_snapshot ON docs(rel_path, mtime_ns, size_bytes);
+                CREATE VIRTUAL TABLE docs_fts USING fts5(
+                    rel_path UNINDEXED, title, body, terms_2gram,
+                    content='docs', content_rowid='rowid',
+                    tokenize='unicode61 remove_diacritics 2'
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO docs(rel_path,stem,title,page_type,mtime_ns,size_bytes,content_hash,body,terms_2gram)
+                 VALUES('wiki/pricing/gypsum-old.md','gypsum-old','구단가','',1,10,'h','old','old')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let out = search_project_inner(
+            project,
+            "석고보드".into(),
+            10,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, "wiki/pricing/gypsum-new.md");
+        assert_eq!(
+            out.results[0].supersedes.as_deref(),
+            Some("wiki/pricing/gypsum-old.md")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_search_without_as_of_excludes_expired_and_superseded_docs() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/spec/expired.md",
+            "---\ntitle: 만료 기준\nvalid_from: 2019-01-01\nvalid_to: 2020-12-31\n---\n\n방수석고 시공 기준 구버전",
+        );
+        write_page(
+            &root,
+            "wiki/spec/superseded.md",
+            "---\ntitle: 대체된 기준\nvalid_from: 2021-01-01\n---\n\n방수석고 시공 기준 중간버전",
+        );
+        write_page(
+            &root,
+            "wiki/spec/active.md",
+            "---\ntitle: 현행 기준\nvalid_from: 2022-01-01\nsupersedes: wiki/spec/superseded.md\n---\n\n방수석고 시공 기준 최신",
+        );
+
+        let default_out = search_project_inner(
+            project.clone(),
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(default_out.results.len(), 1);
+        assert_eq!(default_out.results[0].path, "wiki/spec/active.md");
+
+        let past_out = search_project_inner(
+            project.clone(),
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("2020-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(past_out.results.len(), 1);
+        assert_eq!(past_out.results[0].path, "wiki/spec/expired.md");
+
+        let all_out = search_project_inner(
+            project,
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("all".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_out.results.len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[ignore = "local 10000-page latency measurement"]
     fn fts_latency() {

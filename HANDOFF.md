@@ -2102,3 +2102,35 @@ R130 히든경첩 수량별 하중과 배치 1건 저장. 원문 제품과 제�
 
 ## 2026-12-19 threads-3 조사
 R131 대형 자작합판 접합선 후보 및 보고서 저장. Threads 원문 미확보. 국내 원판 접합 여부와 재단 전 선별 가능 여부 확인 필요.
+
+## PC 커밋 804d681 검토 결과
+
+로컬과 GitHub wiki-ops-2026-11-20의 HEAD 일치. 이번 검토는 코드 수정 없이 수행했다. Rust 명령 테스트 106개 통과(2개 제외, 34개 필터), 커밋 추출본의 검색·임베딩 Vitest 99개와 TDD 22개 통과. 엔진 E2E는 로컬 8/8, 커밋 추출본 3/8이다. docs/knowledge-expansion/2026-09-22의 필수 입력이 Git에 없어 5개 오류가 발생했다.
+
+- 운영 적용 보류. 2904e76 schema.sql을 메모리 SQLite에 실행 후 804d681 스키마를 실행하면 supersedes 컬럼 생성 전 인덱스 생성을 시도해 실패한다. 컬럼 추가 후 기존 행의 시점 필드도 다시 채워야 한다. as_of 미지정 시 필터가 생략되며 증분 인제스트와 삭제에는 stem이 남아 있다.
+- 격리 반례에서 합판 앞뒷면 색상 두 문장과 무관한 전기료 83% 절감 주장을 활용 제안으로 넣었다. auto_miner의 입력 목록만 합성 문서 1개로 교체해 기본 오프라인 실행한 결과 100점으로 장기 기억 active 1건, 보류 0건을 확인했다. 실제 성능 주장이 아니다. 기본 실행은 동일 채점기 재사용, 승인 자동 처리, 미일치 시 첫 원리 강제 연결, 비교 기준 39점 고정이다.
+- 다음 순서로 기존 색인 업그레이드·기본 시점·ID 일관성 회귀를 추가하고, 자동 승인과 무관 인용의 승격을 차단한다. 공개 재현용 자료와 독립 표본으로 같은 입력에 대한 기존·신규 방식의 오승격률을 비교한다. 운영 위키와 로컬 기존 DB 수정, 커밋·푸시 없음.
+
+## 2026-12-18 외부 감사 지적사항 수정 및 재검증 (P1·P2~P5 하드닝)
+
+- **P1 Rust 검색·시점 관리 수정 (`src-tauri/src/commands/search/`)**:
+  - `schema.sql`에서 조기 `idx_docs_supersedes` 생성을 제거하고 `index.rs`의 `ensure_temporal_columns()`에서 `supersedes` 컬럼 추가 -> `docs_fts` rebuild -> 기존 P0 행 `mtime_ns = -1` 강제 재파싱 -> 인덱스 생성 순서로 무중단 업그레이드 수정.
+  - `search_fts()`에서 `as_of = None`일 때 UTC 오늘 날짜(`today_iso_date()`)를 기본 적용해 만료(`valid_to`)·대체(`supersedes`) 문서를 자동 제외하고, 전체 조회는 `as_of = Some("all")`로 명시 분리.
+  - 회귀 테스트 2건(`upgrades_legacy_p0_fts_db_without_supersedes_column_in_place`, `default_search_without_as_of_excludes_expired_and_superseded_docs`) 추가.
+- **P2~P5 의미 일치 검증·HITL 강제·클린 클론 재현성 (`outputs/daesan-nextgen-engine/`)**:
+  - `semantic_verifier.py` 신설: 인용문 원문 존재 외에 수치·단위 근거 대조(모델/규격 코드 예외 처리, `83%`·`9.5mm` 등 단독 수치 차단), 고위험 도메인(전기·화재·단열·비용절감 등) 정렬, 주장->인용문 방향성 토큰 겹침(`>= 0.22`), 기존 발행/지식 중복 Jaccard 차단(`>= 0.72`)을 하드 게이트로 적용(실패 시 `verbatim_grounding = 0`, `total_score <= 35.0`, `approved = False`).
+  - 외부 감사 독성 반례(합판 앞뒷면 색상 원문 + "전기료 83% 절감" 허위 주장) 재현 시 `approved = False`, 총점 35점 이하, LTM 승격 0건 차단 확인.
+  - `PRINCIPLES_DEF[0]` 강제 폴백 제거(키워드 2개 이상 일치 시만 연결, 미일치 시 `[]`), 기본 실행의 `approved=True` 자동 승인 제거(`awaiting_human` 대기, `promoted_ltm_count = 0`), 고정값 `legacy_baseline_avg_score: 39.0` 및 `delta_vs_legacy` 제거.
+  - 공개 1차 제조사 스펙 발췌 기반 `public_fixtures.json`(4개 자재군 5문서, 비공개 데이터 0) 추가해 `docs/knowledge-expansion/` 없는 클린 Git 클론에서도 E2E 11/11 재현.
+- **재검증 결과 (전원 통과, SKIP 0)**:
+  - Rust: `cd src-tauri && cargo test --lib` **142 passed, 0 failed, 2 ignored** (0.19s).
+  - TypeScript: 전체 앱 Vitest **106 test files, 1,557/1,557 passed** (12.62s), `npm run typecheck`, `mcp:build`, `mcp:test` 통과.
+  - 차세대 엔진 E2E: 로컬 **11/11 passed** (0.194s), `/tmp` 클린 클론 격리 환경 **11/11 passed** (0.085s).
+  - 통합 하네스 `python3 -B outputs/daesan-nextgen-harness/run_harness.py --mode all`: **ALL GREEN (ZERO SKIP)** — `doctor`, `sandbox`, `regression`(TS/MCP/flow_v2/Rust), `tdd`(22/22), `gypsum`, `nextgen_e2e`(11/11).
+  - 9개 자재군 45건 실자료 정직 재실행: `awaiting_human 38`, `promoted_ltm 0`, `held 7`(G-E01/G-E02/T-E02/O-E01/O-E06/F-E03/H-E04), `unassigned_principle 14`, 평균 점수 `90.8`(자재군별 82.5~96.3), `typed_edges 38`(강제 연결 제거로 71->38).
+- **남은 한계 (미해결 명시)**:
+  1. `semantic_verifier.py`는 오프라인 결정론적 검증기이며, 실제 `ClaudeCliProvider` + `CodexCliProvider` 라이브 API 교차 실행은 오프라인 환경에서 미실행.
+  2. 증분 인제스트(`src/lib/ingest.ts`, 기존 미커밋 15개 보존 대상)와 삭제(`src/lib/wiki-page-delete.ts`)의 구형 stem 호출은 미전환.
+  3. `search-fts.sqlite`의 거래시점(`recorded_at`) 분리 이중시간 이력 테이블은 미구현.
+  4. `outputs/daesan-nextgen-harness/gypsum_benchmark.py`는 독립 석고보드 픽스처 비교(`39.0 -> 100.0`)를 유지 중.
+  5. 차세대 엔진(`outputs/daesan-nextgen-engine/`)은 운영 Tauri/MCP 런타임과 분리 유지. 운영 위키·로컬 DB·기존 미커밋 15개 파일 변경 없음, 커밋·푸시 없음.

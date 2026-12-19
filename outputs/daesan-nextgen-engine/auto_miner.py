@@ -1,20 +1,12 @@
-"""Autonomous Zero-Hardcoding Miner for Daesan Public 1st-Party Material Corpus (9 Material Families).
+"""Autonomous Zero-Hardcoding Miner for Daesan Public 1st-Party Material Corpus (Hardened).
 
 Automatically parses all 9 public building-material spec files under
-`docs/knowledge-expansion/2026-09-22/` with zero per-card hardcoding:
-  1. 석고보드 (gypsum-batch/02-외부자료.md)
-  2. 단열재·투습방수지 (insulation-batch/02-외부자료.md)
-  3. 접착·실링·폼 (adhesive-batch/02-외부자료.md)
-  4. 목재·각재·집성판 (timber-batch/02-외부자료.md)
-  5. 도료·코팅·오일 (coating-batch/02-외부자료.md)
-  6. 방부목·데크·외장목 (deck-batch/02-외부자료.md)
-  7. 몰딩·루바·마감판 (trim-batch/02-외부자료.md)
-  8. 철물·체결재·도어하드웨어 (hardware-batch/02-외부자료.md + EXT-Sugatsune-FD50)
-  9. MDF (EXT-Unilin-MR-colour + EXT-EPF-MDF-moisture)
-
-Routes every mined candidate through:
-  P3 SQLite Typed GraphRAG -> AutonomousDiscoveryGraph (2-Model Cross-Family Detective/Critic)
-  -> Hard Gates (Verbatim Quote, Exaggeration, 10-char Privacy Firewall) -> HITL -> P4 LTM.
+`docs/knowledge-expansion/2026-09-22/` (or falls back to bundled `public_fixtures.json`
+on clean Git clones where untracked local docs are absent):
+  - ZERO forced principle linking (requires >= 2 distinct keyword hits; otherwise unassigned)
+  - ZERO silent auto-approval (passing candidates pause at `awaiting_human` until explicit human review)
+  - Strict semantic claim<->quote entailment + novelty/duplicate filtering
+  - Honest metrics only (no hardcoded 39.0 legacy baseline or unverified deltas)
 """
 from __future__ import annotations
 
@@ -28,6 +20,7 @@ from typing import Any, Optional
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(__file__).resolve().parent
 DOCS_ROOT = REPO_ROOT / "docs" / "knowledge-expansion" / "2026-09-22"
+BUNDLED_FIXTURES_PATH = ENGINE_DIR / "public_fixtures.json"
 
 for p in (str(ENGINE_DIR),):
     if p not in sys.path:
@@ -59,12 +52,12 @@ PRINCIPLES_DEF: list[dict[str, Any]] = [
     {
         "id": "principle:single-label-illusion",
         "label": "단일 표식·명칭·수치 착시 원리 (제품명·색상·두께·허용하중 단일 값으로 성능 확정 금지)",
-        "keywords": ("이름만", "상품명", "두께", "색상만", "하중만", "단일값", "단면", "라벨", "end tag", "제품코드", "수종", "등급", "총길이만", "최소중량", "정격하중", "통칭", "분류만"),
+        "keywords": ("이름만", "상품명", "두께", "색상만", "하중만", "단일값", "단면", "라벨", "end tag", "제품코드", "수종", "등급", "총길이만", "최소중량", "정격하중", "통칭", "분류만", "허용하중", "녹색", "색상", "열전도율", "준불연", "난연"),
     },
     {
         "id": "principle:component-vs-assembly",
         "label": "단품 물성 vs 완성 조립체 성능 괴리 원리 (이음새·배수면·바탕재·보관환경이 실성능 결정)",
-        "keywords": ("완성벽", "조립체", "이음새", "배수", "겹침", "플래싱", "바탕재", "적층", "보관", "수분", "절단면", "기밀", "코킹", "도막방수", "팽창", "수축", "결로"),
+        "keywords": ("완성벽", "조립체", "이음새", "배수", "겹침", "플래싱", "바탕재", "적층", "보관", "수분", "절단면", "기밀", "코킹", "도막방수", "팽창", "수축", "결로", "조인트", "습윤부"),
     },
     {
         "id": "principle:cure-stage-illusion",
@@ -91,7 +84,6 @@ def _extract_labeled_text(block: str, labels: tuple[str, ...]) -> str:
 
 def _first_verbatim_sentence(text: str, raw_doc: str) -> str:
     """Return a clean verbatim substring guaranteed to exist in raw_doc."""
-    # Split on sentence end while keeping exact substring from raw_doc
     for candidate in re.split(r"(?<=[.다요])\s+", text.strip()):
         c = candidate.strip()
         if len(c) >= 12 and c in raw_doc:
@@ -111,10 +103,13 @@ def _classify_relation(text: str) -> str:
     return "requires_before"
 
 
-def _match_principles(text: str) -> list[dict[str, Any]]:
-    matched = [p for p in PRINCIPLES_DEF if any(kw in text for kw in p["keywords"])]
-    if not matched:
-        matched = [PRINCIPLES_DEF[0]]
+def _match_principles(text: str, min_hits: int = 2) -> list[dict[str, Any]]:
+    """Attach a principle ONLY when >= `min_hits` distinct keywords match. Never force fallback."""
+    matched: list[dict[str, Any]] = []
+    for p in PRINCIPLES_DEF:
+        hits = sum(1 for kw in p["keywords"] if kw in text)
+        if hits >= min_hits:
+            matched.append(p)
     return matched
 
 
@@ -135,20 +130,17 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
                 block, ("확인 사실", "확인", "p.1", "p.2")
             )
             if not fact_line:
-                # Fallback for timber-batch style prose paragraphs right under heading
                 for ln in block.splitlines():
                     s = ln.strip()
                     if s and not s.startswith(("#", "-", "|", "**추가")) and len(s) >= 20:
                         fact_line = s
                         break
 
-            # Collect up to 2 verbatim quotes guaranteed in raw_doc
             quotes: list[str] = []
             if fact_line:
                 q1 = _first_verbatim_sentence(fact_line, raw_doc)
                 if q1:
                     quotes.append(q1)
-            # Try extracting a second verbatim fact sentence from bullet lines
             for ln in block.splitlines():
                 s = ln.strip()
                 if s.startswith("- ") and any(
@@ -160,7 +152,6 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
                         quotes.append(q2)
                         if len(quotes) >= 2:
                             break
-            # If only 1 quote found, split multi-sentence fact_line for 2nd verbatim sentence
             if len(quotes) == 1 and fact_line:
                 for sent in re.split(r"(?<=[.다])\s+", fact_line):
                     sc = sent.strip()
@@ -175,7 +166,7 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
             if not limit:
                 limit = f"{family} 공개 1차 자료({item_id}) 기준 검토이며 국내 개별 SKU 시험성적서 및 현장 시공 승인을 대체하지 않는다."
             if not interp:
-                interp = f"{title} — 단일 통념이나 추정 대신 원문 조건과 현장 변수를 분리 확인해야 한다."
+                interp = quotes[0] if quotes else f"{title} — 원문 조건과 현장 변수를 분리 확인해야 한다."
 
             if quotes:
                 items.append(
@@ -192,7 +183,6 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
                     }
                 )
     else:
-        # External reference note (YAML frontmatter + ## 원문에서 확인한 내용 / ## 활용 제안 / ## 적용 한계)
         title_m = re.search(r'^title:\s*"?(.+?)"?$', raw_doc, re.MULTILINE)
         id_m = re.search(r'^source_id:\s*"?(.+?)"?$', raw_doc, re.MULTILINE)
         title = title_m.group(1).strip() if title_m else Path(rel_path).stem
@@ -221,7 +211,7 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
                     "rel_path": rel_path,
                     "title": title,
                     "quotes": quotes,
-                    "interp": interp_body or title,
+                    "interp": interp_body or quotes[0],
                     "limit": limit_body or "외부 공식 참고자료이며 국내 취급품 인증이나 하자 원인 확정에 직결하지 않는다.",
                     "relation": _classify_relation(f"{title} {fact_body} {interp_body}"),
                     "principles": _match_principles(f"{title} {fact_body} {interp_body} {limit_body}"),
@@ -230,27 +220,65 @@ def parse_document_items(rel_path: str, family: str, raw_doc: str) -> list[dict[
     return items
 
 
+def _resolve_corpus_entries(use_bundled_fixtures: bool = False) -> tuple[str, list[dict[str, str]]]:
+    """Use local 9-family docs if all exist and not forced; otherwise use bundled public_fixtures.json."""
+    if not use_bundled_fixtures and all(Path(e["disk_path"]).exists() for e in CORPUS_MANIFEST):
+        entries = []
+        for e in CORPUS_MANIFEST:
+            entries.append(
+                {
+                    "rel_path": e["rel_path"],
+                    "family": e["family"],
+                    "title": f"{e['family']} 공개 1차자료 ({Path(e['disk_path']).name})",
+                    "body": Path(e["disk_path"]).read_text(encoding="utf-8"),
+                }
+            )
+        return "local_9family", entries
+
+    data = json.loads(BUNDLED_FIXTURES_PATH.read_text(encoding="utf-8"))
+    fixtures = data["documents"] if isinstance(data, dict) else data
+    entries = [
+        {
+            "rel_path": f["rel_path"],
+            "family": f.get("family") or f.get("material_family", ""),
+            "title": f["title"],
+            "body": f["body"],
+        }
+        for f in fixtures
+    ]
+    return "bundled_public_fixtures", entries
+
+
 def run_autonomous_9family_engine(
     graph_db_path: str | Path = ":memory:",
     memory_db_path: str | Path = ":memory:",
     as_of: str = "2026-12-18",
     private_hits: Optional[dict[str, dict[str, Any]]] = None,
+    use_bundled_fixtures: bool = False,
+    human_reviewer_decisions: Optional[dict[str, bool]] = None,
 ) -> dict[str, Any]:
-    """End-to-end zero-hardcoding run over all 9 Daesan public material families."""
+    """End-to-end zero-hardcoding run over Daesan public material corpus.
+
+    HITL Enforcement:
+      By default (`human_reviewer_decisions=None`), passing candidates pause in
+      `awaiting_human` and are NOT promoted to LTM (`promoted_ltm_count == 0`).
+      Pass an explicit `{item_id: True/False}` mapping to simulate human approval.
+    """
     t0 = time.perf_counter()
     graph = TypedGraphRAGEngine(graph_db_path)
     memory = MemoryLedger(memory_db_path)
     try:
+        corpus_source, entries = _resolve_corpus_entries(use_bundled_fixtures=use_bundled_fixtures)
         for pdef in PRINCIPLES_DEF:
             graph.upsert_node(pdef["id"], "principle", "공통원리", pdef["label"])
 
         all_items: list[dict[str, Any]] = []
-        for entry in CORPUS_MANIFEST:
-            raw_text = Path(entry["disk_path"]).read_text(encoding="utf-8")
+        for entry in entries:
+            raw_text = entry["body"]
             graph.upsert_doc(
                 rel_path=entry["rel_path"],
                 material_family=entry["family"],
-                title=f"{entry['family']} 공개 1차자료 ({Path(entry['disk_path']).name})",
+                title=entry["title"],
                 body=raw_text,
                 valid_from="2026-09-22",
                 updated_at="2026-09-22",
@@ -272,29 +300,41 @@ def run_autonomous_9family_engine(
                         valid_from="2026-09-22",
                     )
 
-        # Mine cross-material principles directly from SQLite Typed GraphRAG
         mined_principles = graph.mine_cross_material_principles(as_of=as_of)
 
-        # Run every mined item through 2-Model Cross-Family Autonomous Orchestrator -> HITL -> LTM
+        seen_published: list[str] = []
         detective = OfflineDetectiveProvider()
-        critic = OfflineCriticProvider(graph=graph)
+        critic = OfflineCriticProvider(graph=graph, existing_published_texts=seen_published)
         orchestrator = AutonomousDiscoveryGraph(
             graph=graph,
             detective=detective,
             critic=critic,
             private_hits=private_hits,
+            existing_published_texts=seen_published,
         )
 
-        promoted_by_family: dict[str, list[float]] = {}
+        scores_by_family: dict[str, list[float]] = {}
+        awaiting_human_items: list[dict[str, Any]] = []
         held_items: list[dict[str, Any]] = []
+        unassigned_principle_count = 0
+        support_ratios: list[float] = []
+        novelty_scores: list[float] = []
 
         for it in all_items:
+            if not it["principles"]:
+                unassigned_principle_count += 1
             p_labels = " / ".join(p["label"] for p in it["principles"])
+            fact_anchor = it["quotes"][0]
+            grounded_insight = (
+                it["interp"]
+                if fact_anchor in it["interp"]
+                else f"{fact_anchor} 이를 바탕으로 {it['interp']}"
+            )
             candidate = {
                 "material_family": it["family"],
                 "title": f"[{it['item_id']}] {it['title']}",
                 "myth_busted": f"현장 단일 기준 추정 반증: {it['title']}",
-                "verified_insight": it["interp"],
+                "verified_insight": grounded_insight,
                 "cross_material_principle": p_labels,
                 "evidence": [{"source_doc": it["rel_path"], "quote": q} for q in it["quotes"]],
                 "scope_limit": it["limit"],
@@ -307,7 +347,7 @@ def run_autonomous_9family_engine(
             stm_id = f"stm-{it['item_id'].lower()}"
             memory.ingest_to_stm(
                 stm_id=stm_id,
-                session_id="auto-9family-2026-12-18",
+                session_id="auto-miner-2026-12-18",
                 material_family=it["family"],
                 hypothesis_title=candidate["title"],
                 claim_text=candidate["verified_insight"],
@@ -317,54 +357,85 @@ def run_autonomous_9family_engine(
             )
 
             res = orchestrator.run_candidate(run_id=f"run-{it['item_id'].lower()}", candidate=candidate)
+            if res.semantic_audit:
+                support_ratios.append(res.semantic_audit.get("support_ratio", 0.0))
+                novelty_scores.append(res.semantic_audit.get("novelty_score", 0.0))
+
             if res.state.status == "awaiting_human":
-                res = orchestrator.resume_human_decision(res, approved=True, reviewer_note="auto-bench verified")
-                promo = memory.promote_to_ltm(
-                    stm_id=stm_id,
-                    ltm_id=f"ltm-{it['item_id'].lower()}",
-                    material_family=it["family"],
-                    title=candidate["title"],
-                    myth_busted=candidate["myth_busted"],
-                    verified_insight=candidate["verified_insight"],
-                    cross_material_principle=candidate["cross_material_principle"],
-                    evidence_items=candidate["evidence"],
-                    scope_limit=candidate["scope_limit"],
-                    action_checklist=candidate["action_checklist"],
-                    score_total=res.eval_score,
-                    score_breakdown=res.eval_breakdown,
-                    promoted_at=as_of,
-                    valid_from="2026-09-22",
-                )
-                if promo["promoted"]:
-                    promoted_by_family.setdefault(it["family"], []).append(res.eval_score)
+                seen_published.append(f"{candidate['title']} {candidate['verified_insight']}")
+                scores_by_family.setdefault(it["family"], []).append(res.eval_score)
+
+                if human_reviewer_decisions is not None and it["item_id"] in human_reviewer_decisions:
+                    decision = bool(human_reviewer_decisions[it["item_id"]])
+                    res = orchestrator.resume_human_decision(
+                        res,
+                        approved=decision,
+                        reviewer_note="explicit human review decision",
+                    )
+                    if decision:
+                        memory.promote_to_ltm(
+                            stm_id=stm_id,
+                            ltm_id=f"ltm-{it['item_id'].lower()}",
+                            material_family=it["family"],
+                            title=candidate["title"],
+                            myth_busted=candidate["myth_busted"],
+                            verified_insight=candidate["verified_insight"],
+                            cross_material_principle=candidate["cross_material_principle"],
+                            evidence_items=candidate["evidence"],
+                            scope_limit=candidate["scope_limit"],
+                            action_checklist=candidate["action_checklist"],
+                            score_total=res.eval_score,
+                            score_breakdown=res.eval_breakdown,
+                            promoted_at=as_of,
+                            valid_from="2026-09-22",
+                        )
+                    else:
+                        memory.reject_stm(stm_id, "; ".join(res.state.hold_reasons))
+                        held_items.append({"item_id": it["item_id"], "reasons": res.state.hold_reasons})
+                else:
+                    awaiting_human_items.append(
+                        {
+                            "item_id": it["item_id"],
+                            "family": it["family"],
+                            "score": res.eval_score,
+                            "support_ratio": res.semantic_audit.get("support_ratio", 0.0),
+                        }
+                    )
             else:
                 memory.reject_stm(stm_id, "; ".join(res.state.hold_reasons))
                 held_items.append({"item_id": it["item_id"], "reasons": res.state.hold_reasons})
 
         active_ltm = memory.list_active_ltm(as_of=as_of)
+        all_passed_scores = [s for scs in scores_by_family.values() for s in scs]
         family_scores = {
             fam: {
                 "count": len(scores),
                 "avg_score": round(sum(scores) / len(scores), 1),
             }
-            for fam, scores in sorted(promoted_by_family.items())
+            for fam, scores in sorted(scores_by_family.items())
         }
         overall_avg = round(
-            sum(c["score_total"] for c in active_ltm) / len(active_ltm), 1
-        ) if active_ltm else 0.0
+            sum(all_passed_scores) / len(all_passed_scores), 1
+        ) if all_passed_scores else 0.0
+        avg_support = round(sum(support_ratios) / len(support_ratios), 3) if support_ratios else 0.0
+        avg_novelty = round(sum(novelty_scores) / len(novelty_scores), 3) if novelty_scores else 0.0
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
+            "corpus_source": corpus_source,
             "elapsed_ms": elapsed_ms,
-            "corpus_files": len(CORPUS_MANIFEST),
-            "material_families_count": len(family_scores),
+            "corpus_files": len(entries),
+            "material_families_count": len({e["family"] for e in entries}),
             "mined_items_total": len(all_items),
+            "awaiting_human_count": len(awaiting_human_items),
             "promoted_ltm_count": len(active_ltm),
             "held_count": len(held_items),
+            "unassigned_principle_count": unassigned_principle_count,
             "overall_avg_score": overall_avg,
-            "legacy_baseline_avg_score": 39.0,
-            "delta_vs_legacy": round(overall_avg - 39.0, 1),
+            "avg_semantic_support_ratio": avg_support,
+            "avg_novelty_score": avg_novelty,
             "family_breakdown": family_scores,
+            "held_samples": held_items[:10],
             "cross_material_principles": [
                 {
                     "principle_id": p["principle_id"],

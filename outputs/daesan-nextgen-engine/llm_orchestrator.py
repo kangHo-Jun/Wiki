@@ -9,7 +9,7 @@ Supports:
       * Full-span 10-char privacy leak firewall (assert_no_private_leak_fullspan)
       * Strict cross-family enforcement (detective_family != critic_family)
       * Token / loop / hop budget hard caps
-      * Verbatim quote verification + exaggeration guard
+      * Semantic claim<->quote entailment + exaggeration guard + novelty/duplicate check
       * Human-in-the-Loop interrupt before final LTM promotion
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Optional, Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(__file__).resolve().parent
@@ -31,8 +31,19 @@ for p in (str(ENGINE_DIR), str(TDD_KIT_DIR), str(HARNESS_DIR)):
         sys.path.insert(0, p)
 
 from contracts import AgentBudget, AgentState, assert_no_private_leak_fullspan  # noqa: E402
-from p2_p5_pipeline import detect_exaggeration, score_secondary_knowledge  # noqa: E402
+from p2_p5_pipeline import score_secondary_knowledge  # noqa: E402
 from p3_graph_rag import TypedGraphRAGEngine  # noqa: E402
+
+HARD_REJECT_KEYWORDS = (
+    "private text leak",
+    "exaggeration",
+    "ungrounded quote",
+    "ungrounded numeric",
+    "unsupported domain",
+    "semantic mismatch",
+    "insufficient claim-to-quote",
+    "duplicate/low-novelty",
+)
 
 
 class LLMProvider(Protocol):
@@ -117,22 +128,32 @@ class OfflineDetectiveProvider:
 
 
 class OfflineCriticProvider:
-    """Deterministic Adversarial Critic (family='openai-offline') checking grounding, hype, and scope."""
+    """Deterministic Adversarial Critic (family='openai-offline') checking semantic grounding, hype, novelty, and scope."""
 
     family = "openai-offline"
 
-    def __init__(self, graph: TypedGraphRAGEngine) -> None:
+    def __init__(
+        self,
+        graph: TypedGraphRAGEngine,
+        existing_published_texts: Optional[list[str]] = None,
+    ) -> None:
         self.graph = graph
+        self.existing_published_texts = existing_published_texts if existing_published_texts is not None else []
 
     def generate_json(self, system_prompt: str, user_prompt: str) -> tuple[dict[str, Any], int]:
         payload = json.loads(user_prompt)
         hyp = payload["hypothesis"]
-        eval_res = score_secondary_knowledge(hyp, graph=self.graph)
+        eval_res = score_secondary_knowledge(
+            hyp,
+            graph=self.graph,
+            existing_published_texts=self.existing_published_texts,
+        )
         return (
             {
                 "approved": eval_res["approved"],
                 "score": eval_res["total_score"],
                 "breakdown": eval_res["breakdown"],
+                "semantic_audit": eval_res["semantic_audit"],
                 "issues": eval_res["hold_reasons"],
             },
             310,
@@ -144,6 +165,7 @@ class OrchestratorResult:
     state: AgentState
     eval_score: float = 0.0
     eval_breakdown: dict[str, float] = field(default_factory=dict)
+    semantic_audit: dict[str, Any] = field(default_factory=dict)
 
 
 class AutonomousDiscoveryGraph:
@@ -156,6 +178,7 @@ class AutonomousDiscoveryGraph:
         critic: LLMProvider,
         private_hits: Optional[dict[str, dict[str, Any]]] = None,
         budget: Optional[AgentBudget] = None,
+        existing_published_texts: Optional[list[str]] = None,
     ) -> None:
         if detective.family == critic.family:
             raise ValueError(
@@ -166,6 +189,7 @@ class AutonomousDiscoveryGraph:
         self.critic = critic
         self.private_hits = private_hits or {}
         self.budget = budget or AgentBudget(max_hops=4, max_loops=2, max_tokens=12_000)
+        self.existing_published_texts = existing_published_texts if existing_published_texts is not None else []
 
     def run_candidate(self, run_id: str, candidate: dict[str, Any]) -> OrchestratorResult:
         state = AgentState(
@@ -175,7 +199,6 @@ class AutonomousDiscoveryGraph:
             critic_family=self.critic.family,
         )
         state.trace.append("node:privacy_precheck")
-        # Mandatory pre-outbound full-span 10-char privacy firewall
         try:
             assert_no_private_leak_fullspan(
                 json.dumps(candidate, ensure_ascii=False), self.private_hits, window=10
@@ -200,7 +223,6 @@ class AutonomousDiscoveryGraph:
                 state.hold_reasons.append("token budget exceeded")
                 return OrchestratorResult(state=state)
 
-            # Outbound privacy check on generated hypothesis before sending to critic
             try:
                 assert_no_private_leak_fullspan(
                     json.dumps(hyp, ensure_ascii=False), self.private_hits, window=10
@@ -213,7 +235,7 @@ class AutonomousDiscoveryGraph:
             state.status = "critiquing"
             state.trace.append(f"node:critic(loop={loop})")
             critique, crit_tokens = self.critic.generate_json(
-                "Audit hypothesis for verbatim grounding, exaggeration, and scope limits.",
+                "Audit hypothesis for semantic claim-quote entailment, exaggeration, novelty, and scope limits.",
                 json.dumps({"hypothesis": hyp}, ensure_ascii=False),
             )
             state.tokens_used += crit_tokens
@@ -224,7 +246,12 @@ class AutonomousDiscoveryGraph:
                 return OrchestratorResult(state=state)
 
             # Independent hard gate verification (never blindly trust critic)
-            hard_eval = score_secondary_knowledge(hyp, graph=self.graph, private_hits=self.private_hits)
+            hard_eval = score_secondary_knowledge(
+                hyp,
+                graph=self.graph,
+                private_hits=self.private_hits,
+                existing_published_texts=self.existing_published_texts,
+            )
             if critique.get("approved") and hard_eval["approved"]:
                 state.status = "awaiting_human"
                 state.trace.append("node:hitl_interrupt")
@@ -232,14 +259,14 @@ class AutonomousDiscoveryGraph:
                     state=state,
                     eval_score=hard_eval["total_score"],
                     eval_breakdown=hard_eval["breakdown"],
+                    semantic_audit=hard_eval["semantic_audit"],
                 )
 
             state.hold_reasons = list(dict.fromkeys(hard_eval["hold_reasons"] + critique.get("issues", [])))
-            # Stop retrying on hard security/exaggeration/ungrounded failures
             if any(
                 k in reason
                 for reason in state.hold_reasons
-                for k in ("private text leak", "exaggeration", "ungrounded quote")
+                for k in HARD_REJECT_KEYWORDS
             ):
                 state.status = "held"
                 state.trace.append("node:hard_gate_reject")
@@ -247,6 +274,7 @@ class AutonomousDiscoveryGraph:
                     state=state,
                     eval_score=hard_eval["total_score"],
                     eval_breakdown=hard_eval["breakdown"],
+                    semantic_audit=hard_eval["semantic_audit"],
                 )
 
         state.status = "held"

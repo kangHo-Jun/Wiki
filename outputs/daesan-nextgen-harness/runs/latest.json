@@ -1,9 +1,9 @@
 {
-  "timestamp": "2026-12-18 22:48:23",
-  "run_id": "run-20261218-224823",
+  "timestamp": "2026-12-19 14:22:34",
+  "run_id": "run-20261219-142234",
   "mode": "all",
   "git_branch": "wiki-ops-2026-11-20",
-  "git_head": "2904e76",
+  "git_head": "804d681",
   "overall_passed": true,
   "stages": {
     "doctor": {
@@ -17,32 +17,31 @@
         "node": "/opt/homebrew/bin/node",
         "npm": "/opt/homebrew/bin/npm",
         "npx": "/opt/homebrew/bin/npx",
-        "cargo": null,
-        "rustc": null
+        "cargo": "/Users/zart/.gemini/users/user1/.local-rust/bin/cargo",
+        "rustc": "/Users/zart/.gemini/users/user1/.local-rust/bin/rustc"
       },
-      "cargo_warning": "cargo not found in PATH — Rust cargo test will be SKIPPED until Rust toolchain is installed",
+      "cargo_warning": null,
       "git": {
         "branch": "wiki-ops-2026-11-20",
-        "head": "2904e76",
-        "modified_tracked_count": 26,
+        "head": "804d681",
+        "modified_tracked_count": 24,
         "modified_tracked": [
           "gitignore",
           "HANDOFF.md",
-          "mcp-server/src/api-client.ts",
-          "mcp-server/src/index.ts",
+          "outputs/daesan-nextgen-engine/auto_miner.py",
+          "outputs/daesan-nextgen-engine/llm_orchestrator.py",
+          "outputs/daesan-nextgen-engine/p2_p5_pipeline.py",
+          "outputs/daesan-nextgen-engine/test_nextgen_e2e.py",
+          "outputs/daesan-nextgen-harness/run_harness.py",
           "package-lock.json",
           "package.json",
-          "src-tauri/src/api_server.rs",
           "src-tauri/src/commands/search.rs",
           "src-tauri/src/commands/search/index.rs",
           "src-tauri/src/commands/search/schema.sql",
-          "src-tauri/src/commands/vectorstore.rs",
           "src/components/layout/activity-panel.tsx",
           "src/components/review/review-view.tsx",
           "src/i18n/en.json",
           "src/i18n/zh.json",
-          "src/lib/embedding.test.ts",
-          "src/lib/embedding.ts",
           "src/lib/ingest-parse.test.ts",
           "src/lib/ingest-queue.test.ts",
           "src/lib/ingest-queue.ts",
@@ -50,14 +49,13 @@
           "src/lib/ingest.ts",
           "src/lib/llm-client.test.ts",
           "src/lib/llm-client.ts",
-          "src/lib/search.ts",
           "src/lib/sweep-reviews.ts"
         ]
       }
     },
     "sandbox": {
       "passed": true,
-      "elapsed_ms": 18.2,
+      "elapsed_ms": 17.6,
       "markdown_files": 17,
       "mined_candidates": 12,
       "kept_on_disk": false,
@@ -70,7 +68,7 @@
           "cmd": "npm run typecheck",
           "exit_code": 0,
           "passed": true,
-          "elapsed_ms": 5701.9,
+          "elapsed_ms": 6269.9,
           "stdout_tail": "> llm-wiki@0.4.25 typecheck\n> tsc --build --pretty",
           "stderr_tail": ""
         },
@@ -78,15 +76,15 @@
           "cmd": "npx vitest run src/lib/search-rrf.test.ts src/lib/search.scenarios.test.ts src/lib/search-p1.test.ts src/lib/embedding.test.ts",
           "exit_code": 0,
           "passed": true,
-          "elapsed_ms": 1332.4,
-          "stdout_tail": "\u001b[22m\u001b[39m[Embedding] Indexed \"wiki/b.md\": 1/1 chunks (0 skipped) in 0ms\n\n \u001b[32m✓\u001b[39m src/lib/embedding.test.ts \u001b[2m(\u001b[22m\u001b[2m90 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 68\u001b[2mms\u001b[22m\u001b[39m\n\n\u001b[2m Test Files \u001b[22m \u001b[1m\u001b[32m4 passed\u001b[39m\u001b[22m\u001b[90m (4)\u001b[39m\n\u001b[2m      Tests \u001b[22m \u001b[1m\u001b[32m99 passed\u001b[39m\u001b[22m\u001b[90m (99)\u001b[39m\n\u001b[2m   Start at \u001b[22m 22:48:30\n\u001b[2m   Duration \u001b[22m 358ms\u001b[2m (transform 423ms, setup 91ms, import 434ms, tests 111ms, environment 0ms)\u001b[22m",
+          "elapsed_ms": 1492.4,
+          "stdout_tail": "\u001b[22m\u001b[39m[Embedding] Indexed \"wiki/b.md\": 1/1 chunks (0 skipped) in 0ms\n\n \u001b[32m✓\u001b[39m src/lib/embedding.test.ts \u001b[2m(\u001b[22m\u001b[2m90 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 66\u001b[2mms\u001b[22m\u001b[39m\n\n\u001b[2m Test Files \u001b[22m \u001b[1m\u001b[32m4 passed\u001b[39m\u001b[22m\u001b[90m (4)\u001b[39m\n\u001b[2m      Tests \u001b[22m \u001b[1m\u001b[32m99 passed\u001b[39m\u001b[22m\u001b[90m (99)\u001b[39m\n\u001b[2m   Start at \u001b[22m 14:22:42\n\u001b[2m   Duration \u001b[22m 361ms\u001b[2m (transform 416ms, setup 99ms, import 429ms, tests 108ms, environment 0ms)\u001b[22m",
           "stderr_tail": "\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity.\n\n\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity.\n\n\u001b[90mstderr\u001b[2m | src/lib/embedding.test.ts\u001b[2m > \u001b[22m\u001b[2membedAllPages\u001b[2m > \u001b[22m\u001b[2mdoes not clear existing chunks when a forced rebuild page only embeds partially\n\u001b[22m\u001b[39m[Embedding] Network error reaching http://localhost:1234/v1/embeddings. Check endpoint URL, API key, and connectivity."
         },
         "mcp_build": {
           "cmd": "npm run mcp:build",
           "exit_code": 0,
           "passed": true,
-          "elapsed_ms": 1057.5,
+          "elapsed_ms": 1087.3,
           "stdout_tail": "> llm-wiki@0.4.25 mcp:build\n> npm --prefix mcp-server run build\n\n\n> llm-wiki-mcp-server@0.4.25 build\n> tsc -p tsconfig.json",
           "stderr_tail": ""
         },
@@ -94,22 +92,25 @@
           "cmd": "npm run mcp:test",
           "exit_code": 0,
           "passed": true,
-          "elapsed_ms": 1348.7,
-          "stdout_tail": "ℹ tests 14\nℹ suites 0\nℹ pass 14\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 138.441167",
+          "elapsed_ms": 1368.8,
+          "stdout_tail": "ℹ tests 14\nℹ suites 0\nℹ pass 14\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 136.195083",
           "stderr_tail": ""
         },
         "flow_v2_suite": {
           "cmd": "python3 -B outputs/daesan-flow-2026-12-17/test_flow_suite.py",
           "exit_code": 0,
           "passed": true,
-          "elapsed_ms": 197.2,
+          "elapsed_ms": 324.1,
           "stdout_tail": "PASS test_cross_id_duplicate_candidate\nPASS test_stale_missing_and_tampered_source\nPASS test_partial_and_full_scope\nPASS test_citation_requires_support\nPASS test_local_private_paraphrase_and_privacy_guard\nPASS test_all_gate_rejections\nPASS test_legacy_v1_db_migration\nALL 12/12 TESTS PASSED",
           "stderr_tail": ""
         },
         "rust_cargo_test": {
+          "cmd": "cargo test --manifest-path src-tauri/Cargo.toml",
+          "exit_code": 0,
           "passed": true,
-          "skipped": true,
-          "reason": "cargo not installed in PATH"
+          "elapsed_ms": 57051.1,
+          "stdout_tail": "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "stderr_tail": "  = note: `#[warn(linker_messages)]` on by default\n\nwarning: `llm-wiki` (lib test) generated 10 warnings (run `cargo fix --lib -p llm-wiki --tests` to apply 1 suggestion)\nwarning: `llm-wiki` (lib) generated 7 warnings (7 duplicates)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 44.65s\n     Running unittests src/lib.rs (src-tauri/target/debug/build/llm-wiki/b666fd0b5a186499/out/llm_wiki_lib-b666fd0b5a186499)\n     Running unittests src/main.rs (src-tauri/target/debug/build/llm-wiki/4dd833eba193140d/out/llm_wiki-4dd833eba193140d)\n   Doc-tests llm_wiki_lib"
         }
       }
     },
@@ -117,12 +118,12 @@
       "passed": true,
       "passed_count": 22,
       "total_count": 22,
-      "elapsed_ms": 33.8,
+      "elapsed_ms": 44.9,
       "failures": []
     },
     "gypsum": {
       "passed": true,
-      "elapsed_ms": 2.8,
+      "elapsed_ms": 2.9,
       "current_avg": 39.0,
       "new_avg": 100.0,
       "delta": 61.0,
@@ -130,11 +131,12 @@
     },
     "nextgen_e2e": {
       "passed": true,
-      "passed_count": 8,
-      "total_count": 8,
-      "elapsed_ms": 85.5,
-      "multi_material_avg": 100.0,
-      "delta_vs_legacy": 61.0,
+      "passed_count": 11,
+      "total_count": 11,
+      "elapsed_ms": 215.5,
+      "multi_material_avg": 99.0,
+      "avg_semantic_support_ratio": 0.628,
+      "awaiting_human_count": 4,
       "cross_material_principles": 2,
       "material_families": [
         "MDF",
