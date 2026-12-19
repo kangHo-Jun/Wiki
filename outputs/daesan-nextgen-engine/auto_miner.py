@@ -33,6 +33,7 @@ from llm_orchestrator import (  # noqa: E402
 )
 from p3_graph_rag import TypedGraphRAGEngine  # noqa: E402
 from p4_memory import MemoryLedger  # noqa: E402
+from semantic_verifier import compute_candidate_content_hash  # noqa: E402
 
 CORPUS_MANIFEST: list[dict[str, str]] = [
     {"rel_path": "wiki/gypsum/02-external.md", "disk_path": str(DOCS_ROOT / "gypsum-batch" / "02-외부자료.md"), "family": "석고보드"},
@@ -255,25 +256,45 @@ def run_autonomous_9family_engine(
     as_of: str = "2026-12-18",
     private_hits: Optional[dict[str, dict[str, Any]]] = None,
     use_bundled_fixtures: bool = False,
-    human_reviewer_decisions: Optional[dict[str, bool]] = None,
+    human_reviewer_decisions: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """End-to-end zero-hardcoding run over Daesan public material corpus.
 
     HITL Enforcement:
       By default (`human_reviewer_decisions=None`), passing candidates pause in
       `awaiting_human` and are NOT promoted to LTM (`promoted_ltm_count == 0`).
-      Pass an explicit `{item_id: True/False}` mapping to simulate human approval.
+      Pass either:
+        - `{item_id: {"approved": True/False, "content_hash": "<sha256>"}}` (recommended hash-bound approval), or
+        - `{item_id: True/False}` (strict bool; rejected automatically if content changed since prior review/LTM).
     """
+    parsed_decisions: dict[str, tuple[bool, Optional[str]]] = {}
     if human_reviewer_decisions is not None:
         if not isinstance(human_reviewer_decisions, dict):
             raise TypeError(
-                f"human_reviewer_decisions must be dict[str, bool], got {type(human_reviewer_decisions).__name__}"
+                f"human_reviewer_decisions must be dict[str, bool | dict], got {type(human_reviewer_decisions).__name__}"
             )
         for dec_id, dec_val in human_reviewer_decisions.items():
-            if not isinstance(dec_id, str) or not isinstance(dec_val, bool):
+            if not isinstance(dec_id, str):
+                raise TypeError(f"human_reviewer_decisions key must be str, got {type(dec_id).__name__}")
+            if isinstance(dec_val, bool):
+                parsed_decisions[dec_id] = (dec_val, None)
+            elif isinstance(dec_val, dict):
+                approved_flag = dec_val.get("approved")
+                expected_hash = dec_val.get("content_hash")
+                if not isinstance(approved_flag, bool):
+                    raise TypeError(
+                        f"human_reviewer_decisions[{dec_id!r}]['approved'] must be strict bool, "
+                        f"got {type(approved_flag).__name__}: {approved_flag!r}"
+                    )
+                if not isinstance(expected_hash, str) or not expected_hash.strip():
+                    raise TypeError(
+                        f"human_reviewer_decisions[{dec_id!r}]['content_hash'] must be non-empty str"
+                    )
+                parsed_decisions[dec_id] = (approved_flag, expected_hash.strip())
+            else:
                 raise TypeError(
-                    f"human_reviewer_decisions[{dec_id!r}] must be a strict bool (True/False), "
-                    f"got {type(dec_val).__name__}: {dec_val!r}"
+                    f"human_reviewer_decisions[{dec_id!r}] must be a strict bool (True/False) "
+                    f"or {{'approved': bool, 'content_hash': str}}, got {type(dec_val).__name__}: {dec_val!r}"
                 )
 
     t0 = time.perf_counter()
@@ -352,7 +373,10 @@ def run_autonomous_9family_engine(
                 "valid_from": "2026-09-22",
             }
             stm_id = f"stm-{it['item_id'].lower()}"
-            memory.ingest_to_stm(
+            base_ltm_id = f"ltm-{it['item_id'].lower()}"
+            cand_hash = compute_candidate_content_hash(candidate)
+            prior_ltm = memory.get_latest_ltm_for_base_id(base_ltm_id)
+            stm_meta = memory.ingest_to_stm(
                 stm_id=stm_id,
                 session_id="auto-miner-2026-12-18",
                 material_family=it["family"],
@@ -361,6 +385,10 @@ def run_autonomous_9family_engine(
                 evidence_items=candidate["evidence"],
                 scope_limit=candidate["scope_limit"],
                 created_at=as_of,
+                content_hash=cand_hash,
+            )
+            changed_since_prior = stm_meta["content_changed"] or bool(
+                prior_ltm and prior_ltm.get("content_hash") and prior_ltm["content_hash"] != cand_hash
             )
 
             res = orchestrator.run_candidate(run_id=f"run-{it['item_id'].lower()}", candidate=candidate)
@@ -372,17 +400,27 @@ def run_autonomous_9family_engine(
                 seen_published.append(f"{candidate['title']} {candidate['verified_insight']}")
                 scores_by_family.setdefault(it["family"], []).append(res.eval_score)
 
-                if human_reviewer_decisions is not None and it["item_id"] in human_reviewer_decisions:
-                    decision = human_reviewer_decisions[it["item_id"]]
+                if it["item_id"] in parsed_decisions:
+                    decision, expected_hash = parsed_decisions[it["item_id"]]
+                    if decision and expected_hash is None and changed_since_prior:
+                        reason = (
+                            "approval invalidated: content changed since prior review/LTM; "
+                            "explicit content_hash-bound re-approval required"
+                        )
+                        memory.reject_stm(stm_id, reason)
+                        held_items.append({"item_id": it["item_id"], "reasons": [reason]})
+                        continue
+
                     res = orchestrator.resume_human_decision(
                         res,
                         approved=decision,
                         reviewer_note="explicit human review decision",
+                        expected_content_hash=expected_hash,
                     )
                     if decision and orchestrator.assert_approval_valid(res):
                         memory.promote_to_ltm(
                             stm_id=stm_id,
-                            ltm_id=f"ltm-{it['item_id'].lower()}",
+                            ltm_id=base_ltm_id,
                             material_family=it["family"],
                             title=candidate["title"],
                             myth_busted=candidate["myth_busted"],
@@ -407,6 +445,7 @@ def run_autonomous_9family_engine(
                             "family": it["family"],
                             "score": res.eval_score,
                             "support_ratio": res.semantic_audit.get("support_ratio", 0.0),
+                            "content_hash": res.reviewed_content_hash,
                         }
                     )
             else:

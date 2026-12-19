@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS stm_inbox (
     evidence_json TEXT NOT NULL,
     scope_limit TEXT NOT NULL DEFAULT '',
     confidence REAL NOT NULL DEFAULT 0.5,
+    content_hash TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending', -- pending | promoted | rejected | expired
     reject_reason TEXT DEFAULT '',
     created_at TEXT NOT NULL
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS ltm_knowledge (
     valid_from TEXT,
     valid_to TEXT,
     supersedes_ltm_id TEXT,
+    content_hash TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active', -- active | superseded | demoted
     demote_reason TEXT DEFAULT '',
     promoted_at TEXT NOT NULL
@@ -76,9 +78,31 @@ class MemoryLedger:
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(MEMORY_SCHEMA_SQL)
+        self._ensure_columns()
+
+    def _ensure_columns(self) -> None:
+        """Backward-compatible schema migration for existing SQLite files."""
+        for table in ("stm_inbox", "ltm_knowledge"):
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "content_hash" not in cols:
+                with self.conn:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
+
+    def get_latest_ltm_for_base_id(self, base_ltm_id: str) -> Optional[dict[str, Any]]:
+        """Return the latest (preferring active) LTM row for a base_ltm_id or its versioned children."""
+        row = self.conn.execute(
+            """
+            SELECT * FROM ltm_knowledge
+            WHERE ltm_id = ? OR ltm_id LIKE ?
+            ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, rowid DESC
+            LIMIT 1
+            """,
+            (base_ltm_id, f"{base_ltm_id}-v%"),
+        ).fetchone()
+        return dict(row) if row else None
 
     def ingest_to_stm(
         self,
@@ -91,15 +115,37 @@ class MemoryLedger:
         scope_limit: str,
         created_at: str,
         confidence: float = 0.6,
-    ) -> None:
+        content_hash: str = "",
+    ) -> dict[str, Any]:
         validate_iso_date(created_at, "created_at")
+        if not content_hash:
+            raw_sig = json.dumps(
+                {
+                    "material_family": material_family,
+                    "title": hypothesis_title,
+                    "claim_text": claim_text,
+                    "evidence": evidence_items,
+                    "scope_limit": scope_limit,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            content_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()
+
+        prev = self.conn.execute(
+            "SELECT content_hash, status FROM stm_inbox WHERE stm_id = ?",
+            (stm_id,),
+        ).fetchone()
+        prior_hash = prev["content_hash"] if prev else ""
+        content_changed = bool(prior_hash and prior_hash != content_hash)
+
         with self.conn:
             self.conn.execute(
                 """
                 INSERT OR REPLACE INTO stm_inbox(
                     stm_id, session_id, material_family, hypothesis_title, claim_text,
-                    evidence_json, scope_limit, confidence, status, reject_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                    evidence_json, scope_limit, confidence, content_hash, status, reject_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
                 """,
                 (
                     stm_id,
@@ -110,9 +156,16 @@ class MemoryLedger:
                     json.dumps(evidence_items, ensure_ascii=False),
                     scope_limit,
                     confidence,
+                    content_hash,
                     created_at,
                 ),
             )
+        return {
+            "stm_id": stm_id,
+            "content_hash": content_hash,
+            "prior_hash": prior_hash,
+            "content_changed": content_changed,
+        }
 
     def reject_stm(self, stm_id: str, reason: str) -> None:
         with self.conn:
@@ -180,11 +233,38 @@ class MemoryLedger:
             self.reject_stm(stm_id, f"duplicate of active LTM {dup['ltm_id']}")
             return {"promoted": False, "reason": "duplicate", "existing_ltm_id": dup["ltm_id"]}
 
+        # Versioned LTM ID allocation: prevent UNIQUE constraint crash on re-approval of updated item
+        existing_family = self.conn.execute(
+            """
+            SELECT ltm_id, status FROM ltm_knowledge
+            WHERE ltm_id = ? OR ltm_id LIKE ?
+            ORDER BY rowid ASC
+            """,
+            (ltm_id, f"{ltm_id}-v%"),
+        ).fetchall()
+
+        effective_ltm_id = ltm_id
+        effective_supersedes = supersedes_ltm_id
+        if existing_family:
+            prior_active = [r["ltm_id"] for r in existing_family if r["status"] == "active"]
+            if not effective_supersedes and prior_active:
+                effective_supersedes = prior_active[-1]
+            existing_ids = {r["ltm_id"] for r in existing_family}
+            ver = len(existing_family) + 1
+            while f"{ltm_id}-v{ver}" in existing_ids:
+                ver += 1
+            effective_ltm_id = f"{ltm_id}-v{ver}"
+
         with self.conn:
-            if supersedes_ltm_id:
+            if existing_family:
+                self.conn.execute(
+                    "UPDATE ltm_knowledge SET status = 'superseded' WHERE (ltm_id = ? OR ltm_id LIKE ?) AND status = 'active'",
+                    (ltm_id, f"{ltm_id}-v%"),
+                )
+            elif effective_supersedes:
                 self.conn.execute(
                     "UPDATE ltm_knowledge SET status = 'superseded' WHERE ltm_id = ? AND status = 'active'",
-                    (supersedes_ltm_id,),
+                    (effective_supersedes,),
                 )
             self.conn.execute(
                 """
@@ -192,11 +272,11 @@ class MemoryLedger:
                     ltm_id, fingerprint, material_family, title, myth_busted, verified_insight,
                     cross_material_principle, evidence_json, scope_limit, action_checklist_json,
                     score_total, score_breakdown_json, valid_from, valid_to, supersedes_ltm_id,
-                    status, demote_reason, promoted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
+                    content_hash, status, demote_reason, promoted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
                 """,
                 (
-                    ltm_id,
+                    effective_ltm_id,
                     fp,
                     material_family,
                     title,
@@ -210,12 +290,18 @@ class MemoryLedger:
                     json.dumps(score_breakdown, ensure_ascii=False),
                     valid_from,
                     valid_to,
-                    supersedes_ltm_id,
+                    effective_supersedes,
+                    actual_hash,
                     promoted_at,
                 ),
             )
             self.conn.execute("UPDATE stm_inbox SET status = 'promoted' WHERE stm_id = ?", (stm_id,))
-        return {"promoted": True, "ltm_id": ltm_id, "content_hash": actual_hash}
+        return {
+            "promoted": True,
+            "ltm_id": effective_ltm_id,
+            "supersedes_ltm_id": effective_supersedes,
+            "content_hash": actual_hash,
+        }
 
     def demote_ltm(self, ltm_id: str, reason: str) -> None:
         """Demote a previously promoted LTM card when counter-evidence invalidates it."""

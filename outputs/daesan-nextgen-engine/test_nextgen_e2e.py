@@ -518,5 +518,114 @@ class TestAutonomousOrchestratorAndMinerHardening(unittest.TestCase):
         self.assertGreater(full_summary["avg_semantic_support_ratio"], 0.20)
 
 
+    def test_p0_blocks_stale_id_only_approval_after_source_change(self) -> None:
+        """If source content changes after initial pending review or LTM approval, a stale ID-only bool approval MUST NOT promote the mutated content."""
+        from unittest.mock import patch
+        import sqlite3
+        import auto_miner as am
+
+        def _make_doc(line: str) -> str:
+            return (
+                "title: 합판 외관 시험\n"
+                "source_id: PROBE\n"
+                "## 원문에서 확인한 내용\n"
+                f"{line}. 합판의 뒷면 색상은 어두운 갈색이다.\n"
+                "## 활용 제안\n"
+                f"{line}.\n"
+                "## 적용 한계\n"
+                "이 시험은 국내 개별 SKU의 성능을 대체하지 않는다.\n"
+            )
+
+        before = "합판의 표면 색상은 밝은 갈색이다"
+        after = "합판의 표면 색상은 선명한 청색이다"
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            mem_db = Path(d) / "mem.db"
+            with patch.object(
+                am,
+                "_resolve_corpus_entries",
+                return_value=("synthetic", [dict(rel_path="wiki/test/probe.md", family="합판", title="합판 외관 시험", body=_make_doc(before))]),
+            ):
+                r1 = am.run_autonomous_9family_engine(memory_db_path=mem_db, human_reviewer_decisions=None)
+            self.assertEqual(r1["awaiting_human_count"], 1)
+            self.assertEqual(r1["promoted_ltm_count"], 0)
+
+            # Content mutates before approval, caller passes stale ID-only {"PROBE": True}
+            with patch.object(
+                am,
+                "_resolve_corpus_entries",
+                return_value=("synthetic", [dict(rel_path="wiki/test/probe.md", family="합판", title="합판 외관 시험", body=_make_doc(after))]),
+            ):
+                r2 = am.run_autonomous_9family_engine(memory_db_path=mem_db, human_reviewer_decisions={"PROBE": True})
+            self.assertEqual(r2["promoted_ltm_count"], 0)
+            self.assertEqual(r2["held_count"], 1)
+            with sqlite3.connect(mem_db) as conn:
+                rows = conn.execute("SELECT verified_insight FROM ltm_knowledge WHERE status='active'").fetchall()
+            self.assertEqual(rows, [])
+
+    def test_p0_ltm_versioning_supersedes_without_unique_crash(self) -> None:
+        """Re-approving updated content with an explicit content_hash MUST supersede v1 and insert v2 cleanly without SQLite UNIQUE crash."""
+        from unittest.mock import patch
+        import sqlite3
+        import auto_miner as am
+
+        def _make_doc(line: str) -> str:
+            return (
+                "title: 합판 외관 시험\n"
+                "source_id: PROBE\n"
+                "## 원문에서 확인한 내용\n"
+                f"{line}. 합판의 뒷면 색상은 어두운 갈색이다.\n"
+                "## 활용 제안\n"
+                f"{line}.\n"
+                "## 적용 한계\n"
+                "이 시험은 국내 개별 SKU의 성능을 대체하지 않는다.\n"
+            )
+
+        before = "합판의 표면 색상은 밝은 갈색이다"
+        after = "합판의 표면 색상은 선명한 청색이다"
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            mem_db = Path(d) / "mem.db"
+            # Step 1: approve v1
+            with patch.object(
+                am,
+                "_resolve_corpus_entries",
+                return_value=("synthetic", [dict(rel_path="wiki/test/probe.md", family="합판", title="합판 외관 시험", body=_make_doc(before))]),
+            ):
+                r1 = am.run_autonomous_9family_engine(memory_db_path=mem_db, human_reviewer_decisions={"PROBE": True})
+            self.assertEqual(r1["promoted_ltm_count"], 1)
+
+            # Step 2: content changes; stale ID-only approval MUST NOT crash or overwrite v1
+            with patch.object(
+                am,
+                "_resolve_corpus_entries",
+                return_value=("synthetic", [dict(rel_path="wiki/test/probe.md", family="합판", title="합판 외관 시험", body=_make_doc(after))]),
+            ):
+                r2_stale = am.run_autonomous_9family_engine(memory_db_path=mem_db, human_reviewer_decisions={"PROBE": True})
+                self.assertEqual(r2_stale["held_count"], 1)
+                self.assertEqual(r2_stale["promoted_ltm_count"], 1)  # still only v1 active
+
+                # Step 3: get exact hash for updated content and submit hash-bound re-approval
+                r2_review = am.run_autonomous_9family_engine(memory_db_path=mem_db, human_reviewer_decisions=None)
+                # Extract current hash from awaiting_human or compute directly
+                with sqlite3.connect(mem_db) as conn:
+                    new_hash = conn.execute("SELECT content_hash FROM stm_inbox WHERE stm_id='stm-probe'").fetchone()[0]
+                r3 = am.run_autonomous_9family_engine(
+                    memory_db_path=mem_db,
+                    human_reviewer_decisions={"PROBE": {"approved": True, "content_hash": new_hash}},
+                )
+            self.assertEqual(r3["promoted_ltm_count"], 1)
+            with sqlite3.connect(mem_db) as conn:
+                rows = conn.execute(
+                    "SELECT ltm_id, status, supersedes_ltm_id, verified_insight FROM ltm_knowledge ORDER BY rowid ASC"
+                ).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0][1], "superseded")
+            self.assertEqual(rows[1][0], "ltm-probe-v2")
+            self.assertEqual(rows[1][1], "active")
+            self.assertEqual(rows[1][2], "ltm-probe")
+            self.assertIn("선명한 청색", rows[1][3])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2173,3 +2173,31 @@ GitHub 원격 HEAD와 로컬 일치. Rust lib 142개 통과·2개 제외, 앱 Vi
 ### 남은 한계 (P1/P2 과제)
 - 결정론적 오프라인 검증기는 깊은 패러프레이즈 의미를 완전히 포착하지 못함(로컬 36건 보류 원인) -> P1 라이브 `Codex` 가설 발굴 + `Claude` 적대적 반박 연결 필요.
 - 기발행 블로그 코퍼스 및 영구 LTM DB 중복 비교(P1-5), 비사전정의 신규 공통 원리 발굴(P1-7), 검색 구형 stem 쓰기·삭제 및 다단계 대체 이력은 P1 후속 과제로 유지.
+
+## b757285 독립 재검증
+
+로컬 및 GitHub 원격 해시 일치. 하네스 6단계 통과(기록은 임시 폴더), 로컬·커밋 추출본 E2E 각각 15/15. 이전 허위 주장 6건 보류와 문자열 승인 거부 확인. 실자료 45건 중 대기 9건(평균 87.6점), 보류 36건, 자동 등록 0건 재현. 보류의 적정성은 미판정.
+
+[재현 스크립트](docs/audits/recheck-b757285.py)는 python3 -B로 실행한다. 새 합성 반례 5건(긍정→부정, 폭·높이 교환, 모델 간 두께 전용, 미만→이하, 앞뒷면 색상 혼동)이 모두 검토 대기까지 통과했으며 기본 장기 등록은 0건이다. 최초 검토 후 원문이 바뀌면 같은 ID에 전달된 승인으로 바뀐 내용이 등록됐다. 이미 등록한 ID를 변경 후 재승인하면 ltm_id UNIQUE 충돌이 발생했다. 검토 시점 해시를 승인 요청 및 DB에 필수로 연결하고 변경분은 별도 버전으로 저장하는 작업을 우선한다. 두 감사 스크립트는 로컬 미추적 상태다. 운영 변경 및 푸시 없음.
+
+## 2026-12-19 승인 무결성 2건 마감 및 고엣지 소재 10선 전환
+
+`b757285` 독립 재검증에서 확인된 운영 승인 무결성 결함 2건을 수정하고, 규칙 기반 정규식 땜질 루프를 종료한 뒤 실제 대산 고엣지 콘텐츠 소재 산출 단계로 전환했다.
+
+### 수정 내역 (승인 무결성 2건)
+1. **승인-해시 바인딩 강제 (`outputs/daesan-nextgen-engine/p4_memory.py`, `auto_miner.py`)**
+   - `stm_inbox` 및 `ltm_knowledge`에 `content_hash` 컬럼(기존 DB 호환 `ALTER TABLE` 마이그레이션 포함) 추가.
+   - 검토 대기 또는 승인 이후 원문이 변경된 상태에서 해시 없는 구 ID 단독 승인(`{"PROBE": True}`)이 들어오면 자동 차단(`held`). 명시적 해시 바인딩 승인(`{"PROBE": {"approved": True, "content_hash": "<sha256>"}}`)만 허용.
+2. **LTM 버전 관리 (`outputs/daesan-nextgen-engine/p4_memory.py`)**
+   - 기등록 LTM 항목을 수정·재승인할 때 `ltm_id` UNIQUE 충돌이 발생하지 않도록 기존 활성 레코드를 `superseded` 처리하고 `ltm-{id}-v2`(`supersedes_ltm_id` 연결)로 안전 적재.
+3. **회귀 테스트 추가 (`outputs/daesan-nextgen-engine/test_nextgen_e2e.py`)**
+   - E2E 15건 → **17건** (`test_p0_blocks_stale_id_only_approval_after_source_change`, `test_p0_ltm_versioning_supersedes_without_unique_crash` 추가).
+
+### 재검증 결과
+- `python3 -B docs/audits/recheck-b757285.py`: `pending_then_changed` → `active []` (변조 차단), `approved_then_changed` → `IntegrityError` 없음 + 구버전 유지(`active` 1건).
+- `python3 -B docs/audits/recheck-c7e4699.py`: 7/7 통과 유지.
+- `python3 -B outputs/daesan-nextgen-engine/test_nextgen_e2e.py`: **17/17 통과**.
+- `python3 -B outputs/daesan-nextgen-harness/run_harness.py --mode all`: **ALL GREEN (ZERO SKIP)**.
+
+### 실전 산출물 전환 (10건)
+- `docs/content-planning/` 103개 기존 기획·스레드 문서와 교차 대조해 중복 0건인 고엣지 소재 10선을 `outputs/daesan-nextgen-engine/high-edge-candidates-2026-12-19.md`에 정리 완료.
