@@ -168,7 +168,7 @@ describe("long-source ingest planning", () => {
     expect(computeIngestGenerationMaxTokens(64_000)).toBe(8_192)
     expect(computeIngestGenerationMaxTokens(128_000)).toBe(16_384)
     expect(computeIngestGenerationMaxTokens(256_000)).toBe(24_576)
-    expect(computeIngestGenerationMaxTokens(1_000_000)).toBe(32_768)
+    expect(computeIngestGenerationMaxTokens(1_000_000)).toBe(65_536)
     expect(computeIngestReviewMaxTokens(1_000_000)).toBe(8_192)
   })
 
@@ -203,5 +203,16 @@ describe("long-source ingest planning", () => {
     expect(chunks.some((chunk) => chunk.headingPath.includes("Section Two"))).toBe(true)
     expect(chunks[1].overlapBefore.length).toBeGreaterThan(0)
     expect(chunks[1].main.startsWith(chunks[0].main.slice(-200))).toBe(false)
+  })
+})
+
+describe("buildGenerationPrompt aggregate output size", () => {
+  it("never asks the model to write the index or a rewritten overview", () => {
+    const prompt = buildGenerationPrompt("schema", "purpose", "# Index\n- [[a]]", "source.pdf", "# Overview")
+
+    expect(prompt).toMatch(/Do NOT output a wiki\/index\.md block/)
+    expect(prompt).not.toMatch(/preserve all existing entries/i)
+    expect(prompt).not.toMatch(/An updated wiki\/overview\.md/)
+    expect(prompt).toMatch(/Do NOT output a wiki\/overview\.md block/)
   })
 })

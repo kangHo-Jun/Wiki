@@ -1,0 +1,17 @@
+test_all_terms_do_not_approve (__main__.Replay) ... ok
+test_atomic_failure (__main__.Replay) ... ok
+test_clone (__main__.Replay) ... ok
+test_inbox_transition (__main__.Replay) ... ok
+test_partial_and_conflicting_prices (__main__.Replay) ... ok
+test_persisted (__main__.Replay) ... ok
+test_real_counterexample (__main__.Replay) ... ok
+test_replay_duplicate (__main__.Replay) ... ok
+test_reverse_order (__main__.Replay) ... ok
+test_spoofed_header (__main__.Replay) ... ok
+test_weak_links (__main__.Replay) ... ok
+test_wrong_width (__main__.Replay) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.800s
+
+OK

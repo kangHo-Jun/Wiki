@@ -1331,7 +1331,7 @@ describe("embedAllPages", () => {
     const upsertCalls = mockInvoke.mock.calls.filter((c) => c[0] === "vector_upsert_chunks")
     expect(upsertCalls).toHaveLength(2)
     const pageIds = upsertCalls.map((c) => (c[1] as { pageId: string }).pageId).sort()
-    expect(pageIds).toEqual(["attention", "rope"])
+    expect(pageIds).toEqual(["wiki/rope.md", "wiki/sub/attention.md"])
   })
 
   it("clears the chunk table before a forced rebuild", async () => {
@@ -1535,7 +1535,7 @@ describe("embedAllPages", () => {
     expect(commands).toContain("vector_drop_legacy")
     const upserts = mockInvoke.mock.calls.filter((call) => call[0] === "vector_upsert_chunks")
     expect(upserts).toHaveLength(1)
-    expect((upserts[0][1] as { pageId: string }).pageId).toBe("body")
+    expect((upserts[0][1] as { pageId: string }).pageId).toBe("wiki/body.md")
     expect(commands.indexOf("vector_drop_legacy")).toBeGreaterThan(commands.lastIndexOf("vector_upsert_chunks"))
   })
 
@@ -1743,7 +1743,7 @@ describe("embedAllPages", () => {
     expect(count).toBe(1)
     const upserts = mockInvoke.mock.calls.filter((c) => c[0] === "vector_upsert_chunks")
     expect(upserts).toHaveLength(1)
-    expect((upserts[0][1] as { pageId: string }).pageId).toBe("b")
+    expect((upserts[0][1] as { pageId: string }).pageId).toBe("wiki/b.md")
   })
 })
 

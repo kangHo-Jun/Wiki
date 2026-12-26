@@ -9,6 +9,7 @@ import {
   listDirectory,
 } from "@/commands/fs"
 import { streamChat } from "@/lib/llm-client"
+import { buildIndexEntriesFromPages, mergeIndexEntries } from "@/lib/index-merge"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { parseWithMineru } from "@/lib/mineru"
@@ -46,13 +47,87 @@ const LONG_SOURCE_CHUNK_MIN = 12_000
 const LONG_SOURCE_CHUNK_MAX = 60_000
 const LONG_SOURCE_DIGEST_MAX = 15_000
 const LONG_SOURCE_CHUNK_ANALYSIS_MAX = 40_000
+// Analysis output is context for generation only (never written to the
+// wiki). 4,096 was routinely exceeded by Korean analyses, and since Gemini
+// MAX_TOKENS is now a hard error every such source failed.
+const INGEST_ANALYSIS_MAX_TOKENS = 16_384
+const INGEST_CHUNK_ANALYSIS_MAX_TOKENS = 8_192
 const INGEST_GENERATION_TOKENS_DEFAULT = 8_192
 const INGEST_GENERATION_TOKENS_128K = 16_384
 const INGEST_GENERATION_TOKENS_256K = 24_576
-const INGEST_GENERATION_TOKENS_512K = 32_768
+// Gemini 2.5 Flash output ceiling; only generated tokens are billed.
+const INGEST_GENERATION_TOKENS_512K = 65_536
 const REVIEW_STAGE_MIN_SIGNAL_CHARS = 10_000
 const REVIEW_STAGE_MIN_FILE_BLOCKS = 4
-const AGGREGATE_WIKI_PATHS = ["wiki/index.md", "wiki/overview.md", "wiki/log.md"] as const
+// overview.md is deliberately absent: ingest no longer regenerates it (a
+// full rewrite on every source exhausted the output budget). index.md is
+// append-merged from new entries only — see index-merge.ts.
+const AGGREGATE_WIKI_PATHS = ["wiki/log.md"] as const
+const OVERVIEW_PATH = "wiki/overview.md"
+
+/**
+ * Keep the raw model reply when a generation is rejected, so a format
+ * failure (e.g. an unclosed FILE block) can be diagnosed afterwards.
+ * Written under the project's .llm-wiki/ingest-debug/; never throws.
+ */
+async function saveIngestDebugDump(
+  projectPath: string,
+  sourceIdentity: string,
+  generation: string,
+  warnings: string[],
+): Promise<void> {
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+    const name = getFileName(sourceIdentity).replace(/[^\p{L}\p{N}._-]+/gu, "_").slice(0, 80)
+    const body = [
+      `source: ${sourceIdentity}`,
+      `saved: ${new Date().toISOString()}`,
+      "",
+      "## Parser warnings",
+      ...warnings.map((w) => `- ${w}`),
+      "",
+      "## Raw generation",
+      generation,
+    ].join("\n")
+    await writeFile(`${normalizePath(projectPath)}/.llm-wiki/ingest-debug/${stamp}-${name}.txt`, body)
+  } catch (err) {
+    console.warn("[ingest] failed to save debug dump:", err)
+  }
+}
+
+function isIgnoredAggregateWarning(warning: string): boolean {
+  return warning.includes(`"${OVERVIEW_PATH}"`) || warning.includes(`"wiki/index.md"`)
+}
+
+/**
+ * Append index entries for the content pages this ingest wrote. Returns
+ * true when wiki/index.md was updated.
+ */
+async function updateIndexFromWrittenPages(projectPath: string, writtenPaths: string[]): Promise<boolean> {
+  const pp = normalizePath(projectPath)
+  const pages: { path: string; content: string }[] = []
+  for (const rel of new Set(writtenPaths)) {
+    if (isLogPath(rel) || isListingPath(rel)) continue
+    const content = await tryReadFile(`${pp}/${rel}`)
+    if (content) pages.push({ path: rel, content })
+  }
+  const entries = buildIndexEntriesFromPages(pages)
+  if (!entries) return false
+  const indexPath = `${pp}/wiki/index.md`
+  const existing = await tryReadFile(indexPath)
+  const merged = mergeIndexEntries(existing || "", entries)
+  if (merged.added.length === 0) return false
+  await writeFile(indexPath, merged.content)
+  return true
+}
+
+function isOverviewPath(relativePath: string): boolean {
+  return relativePath === OVERVIEW_PATH || relativePath.endsWith("/overview.md")
+}
+
+function isIndexPath(relativePath: string): boolean {
+  return relativePath === "wiki/index.md" || relativePath.endsWith("/index.md")
+}
 
 function appendSavedImageRefsForCaption(content: string, images: SavedImage[]): string {
   if (images.length === 0) return content
@@ -264,6 +339,23 @@ const OPENER_LINE = /^---\s*FILE:\s*(.+?)\s*---\s*$/i
 const CLOSER_LINE = /^---\s*END\s+FILE\s*---\s*$/i
 
 /**
+ * If a block's content ends with a bare `---` that cannot be a frontmatter
+ * delimiter, remove it (and trailing blank lines) and return true.
+ * Frontmatter uses `---` in pairs, so a trailing `---` only counts as a
+ * closer when the block holds an odd number of bare `---` lines.
+ */
+function popBareCloser(contentLines: string[]): boolean {
+  let last = contentLines.length - 1
+  while (last >= 0 && contentLines[last].trim() === "") last--
+  if (last < 0 || contentLines[last].trim() !== "---") return false
+  const bare = contentLines.filter((l) => l.trim() === "---").length
+  if (bare % 2 === 0) return false
+  contentLines.length = last
+  while (contentLines.length > 0 && contentLines[contentLines.length - 1].trim() === "") contentLines.pop()
+  return true
+}
+
+/**
  * Reject FILE block paths that try to escape the project's `wiki/`
  * directory. The path field comes straight out of LLM-generated text,
  * which means an attacker can plant prompt injection in a source
@@ -413,8 +505,21 @@ export function parseFileBlocks(text: string): ParseFileBlocksResult {
         break
       }
 
+      // Models sometimes close a block with a bare `---` instead of
+      // `---END FILE---`. Accept that when the next block's opener
+      // follows (the opener line is left for the outer loop).
+      if (fenceMarker === null && OPENER_LINE.test(line) && popBareCloser(contentLines)) {
+        closed = true
+        break
+      }
+
       contentLines.push(line)
       i++
+    }
+
+    // Same bare `---` closer at the very end of the response.
+    if (!closed && fenceMarker === null && popBareCloser(contentLines)) {
+      closed = true
     }
 
     if (!closed) {
@@ -820,7 +925,7 @@ async function autoIngestImpl(
         },
       },
       signal,
-      { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: 4096 },
+      { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: INGEST_ANALYSIS_MAX_TOKENS },
     )
   }
 
@@ -884,7 +989,30 @@ async function autoIngestImpl(
 
   const generationActivity = useActivityStore.getState().items.find((i) => i.id === activityId)
   if (generationActivity?.status === "error") {
-    throw new Error(generationActivity.detail || "Generation stream failed")
+    const detail = generationActivity.detail || "Generation stream failed"
+    if (!signal?.aborted && generation) {
+      // Keep what the model produced before failing (e.g. MAX_TOKENS) so
+      // runaway or repetitive output can be diagnosed afterwards.
+      await saveIngestDebugDump(pp, sourceIdentity, generation, [detail])
+    }
+    throw new Error(detail)
+  }
+
+  // Validate the entire generation before any page writes. A dropped tail
+  // must never turn into a fallback summary and a successful cache entry.
+  const generationParse = parseFileBlocks(generation)
+  // Truncated index/overview blocks are harmless: ingest never writes them
+  // from model output (the app builds index entries itself).
+  const truncatedBlock = generationParse.warnings.some(
+    (w) => w.includes("was not closed") && !isIgnoredAggregateWarning(w),
+  )
+  if (!signal?.aborted && truncatedBlock) {
+    await saveIngestDebugDump(pp, sourceIdentity, generation, generationParse.warnings)
+  }
+  if (signal?.aborted || truncatedBlock) {
+    const message = signal?.aborted ? "Ingest cancelled" : "Incomplete generation: missing or truncated FILE blocks; no wiki pages were written."
+    activity.updateItem(activityId, { status: "error", detail: message })
+    throw new Error(message)
   }
 
   let reviewSuggestionOutput = ""
@@ -948,6 +1076,15 @@ async function autoIngestImpl(
   const writtenPaths = writeResult.writtenPaths
   const writeWarnings = writeResult.warnings
   const hardFailures = writeResult.hardFailures
+
+  try {
+    if (await updateIndexFromWrittenPages(pp, writtenPaths)) writtenPaths.push("wiki/index.md")
+  } catch (err) {
+    const msg = `Failed to write "wiki/index.md": ${err instanceof Error ? err.message : String(err)}`
+    console.error(`[ingest] ${msg}`)
+    writeWarnings.push(msg)
+    hardFailures.push("wiki/index.md")
+  }
 
   const aggregateRepairPaths = aggregatePathsNeedingRepair(writtenPaths, writeWarnings)
   const repairableAggregatePaths = aggregateRepairPaths.filter((path) =>
@@ -1103,6 +1240,17 @@ async function autoIngestImpl(
   ]
   if (reviewItems.length > 0) {
     useReviewStore.getState().addItems(reviewItems)
+  }
+
+  const incompleteOutput = writeWarnings.some(
+    (w) =>
+      (w.includes("was not closed") && !isIgnoredAggregateWarning(w)) ||
+      w.startsWith("Aggregate repair failed:"),
+  )
+  if (incompleteOutput || hardFailures.length > 0) {
+    const message = "Incomplete ingest: some generated files failed; partial pages were retained but no success cache was saved."
+    activity.updateItem(activityId, { status: "error", detail: message, filesWritten: [...new Set(writtenPaths)] })
+    throw new Error(message)
   }
 
   // ── Step 5: Save to cache ───────────────────────────────────
@@ -1285,12 +1433,14 @@ function aggregateRepairSectionCap(maxContextSize: number | undefined): number {
 
 function isAggregateRepairSafe(
   path: string,
-  index: string,
+  _index: string,
   overview: string,
   maxContextSize: number | undefined,
 ): boolean {
   const cap = aggregateRepairSectionCap(maxContextSize)
-  if (path === "wiki/index.md") return index.length <= cap
+  // Index repair emits only new entries (merged by code), so the size of
+  // the existing index no longer limits it.
+  if (path === "wiki/index.md") return true
   if (path === "wiki/overview.md") return overview.length <= cap
   return true
 }
@@ -1615,13 +1765,19 @@ async function writeFileBlocks(
         const existing = await tryReadFile(fullPath)
         const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
         await writeFile(fullPath, appended)
+      } else if (isOverviewPath(relativePath)) {
+        // Ingest never rewrites the overview (see AGGREGATE_WIKI_PATHS).
+        // A model that emits one anyway is ignored, not treated as a failure.
+        warnings.push(`Ignored "${relativePath}" — overview is not regenerated during ingest.`)
+        continue
+      } else if (isIndexPath(relativePath)) {
+        // The app writes index entries from the generated pages itself
+        // (see updateIndexFromWrittenPages); a model index block is ignored.
+        warnings.push(`Ignored "${relativePath}" — index entries are built from the generated pages.`)
+        continue
       } else if (
         isListingPath(relativePath)
       ) {
-        // Listing pages (index / overview) are always overwritten
-        // wholesale — their sources field is incidental and merging
-        // wouldn't make semantic sense (they aren't source-derived
-        // content pages).
         await writeFile(fullPath, content)
       } else {
         // Content pages (entities / concepts / queries / synthesis /
@@ -1838,9 +1994,9 @@ export function buildGenerationPrompt(
     `1. A source summary page at **${summaryPath}** (MUST use this exact path)`,
     "2. Entity or schema-defined typed pages for key named things identified in the analysis. Prefer schema-defined directories when present; otherwise use wiki/entities/.",
     "3. Concept or schema-defined typed pages for key ideas, methods, techniques, and abstractions. Prefer schema-defined directories when present; otherwise use wiki/concepts/.",
-    "4. An updated wiki/index.md — add new entries to existing categories, preserve all existing entries",
+    "4. Do NOT output a wiki/index.md block. The application adds index entries for the pages you create.",
     "5. A log entry for wiki/log.md (just the new entry to append, format: ## [YYYY-MM-DD] ingest | Title)",
-    "6. An updated wiki/overview.md — a high-level summary of what the entire wiki covers, updated to reflect the newly ingested source. This should be a comprehensive 2-5 paragraph overview of ALL topics in the wiki, not just the new source.",
+    "Do NOT output a wiki/overview.md block. The overview is maintained separately and is not updated during ingest.",
     "",
     "## Frontmatter Rules (CRITICAL — parser is strict)",
     "",
@@ -1920,8 +2076,8 @@ export function buildGenerationPrompt(
     "  SEARCH: automated technical debt detection AI generated code | software quality metrics LLM code generation | static analysis tools agentic software development",
     "",
     purpose ? `## Wiki Purpose\n${purpose}` : "",
-    index ? `## Current Wiki Index (preserve all existing entries, add new ones)\n${index}` : "",
-    overview ? `## Current Overview (update this to reflect the new source)\n${overview}` : "",
+    index ? `## Current Wiki Index (context only — use it to link to and avoid duplicating existing pages; do not output it)\n${index}` : "",
+    overview ? `## Current Overview (context only — do not output it)\n${overview}` : "",
     "",
     // ── OUTPUT FORMAT MUST BE THE LAST SECTION — models weight recent instructions highest ──
     "## Output Format (MUST FOLLOW EXACTLY — this is how the parser reads your response)",
@@ -2052,8 +2208,6 @@ function buildAggregateRepairPrompt(
     "",
     "Rules:",
     `- Use today's date ${today} for log entries and frontmatter dates.`,
-    "- For wiki/index.md: output the complete updated index, preserving existing entries and adding the new source-derived entries.",
-    "- For wiki/overview.md: output the complete updated overview, reflecting the full wiki plus this new source.",
     "- For wiki/log.md: output only the new log entry to append, format `## [YYYY-MM-DD] ingest | Title`.",
     "- Output only FILE blocks. Nothing else.",
     "",
@@ -2484,7 +2638,7 @@ async function analyzeLongSourceInChunks(
         },
       },
       signal,
-      { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: 4096 },
+      { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: INGEST_CHUNK_ANALYSIS_MAX_TOKENS },
     )
 
     if (signal?.aborted) throw new Error("Ingest cancelled")
@@ -2905,7 +3059,7 @@ export async function executeIngestWrites(
     "---END FILE---",
     "```",
     "",
-    "For wiki/log.md, include a log entry to append. For all other files, output the complete file content.",
+    "For wiki/log.md, include a log entry to append. For wiki/index.md, output ONLY the new entries under their `## Section` / `### Subsection` headings; the application appends them. For all other files, output the complete file content.",
     "Use relative paths from the project root (e.g., wiki/sources/topic.md).",
     "Do not include any other text outside the FILE blocks.",
   ]
@@ -2986,6 +3140,9 @@ export async function executeIngestWrites(
           ? `${existing}\n\n${content.trim()}`
           : content.trim()
         await writeFile(fullPath, appended)
+      } else if (isIndexPath(relativePath)) {
+        const existing = await tryReadFile(fullPath)
+        await writeFile(fullPath, mergeIndexEntries(existing || "", content).content)
       } else {
         await writeFile(fullPath, content)
       }

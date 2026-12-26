@@ -1,0 +1,121 @@
+{
+ "start": 1797421733.314591,
+ "hash": "148418c5914b94e7652ab8330a1ce1095955379b3d01b1876355afa1c6bb6708",
+ "end": 1797421754.7855842,
+ "code": 0,
+ "usage": {
+  "input_tokens": 2,
+  "cache_creation_input_tokens": 24923,
+  "cache_read_input_tokens": 649,
+  "output_tokens": 2050,
+  "output_tokens_details": {
+   "thinking_tokens": 1501
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 24923,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [
+   {
+    "input_tokens": 2,
+    "output_tokens": 2050,
+    "cache_read_input_tokens": 649,
+    "cache_creation_input_tokens": 24923,
+    "cache_creation": {
+     "ephemeral_5m_input_tokens": 0,
+     "ephemeral_1h_input_tokens": 24923
+    },
+    "type": "message"
+   }
+  ],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "models": {
+  "claude-opus-5-5": {
+   "inputTokens": 2,
+   "outputTokens": 2050,
+   "cacheReadInputTokens": 649,
+   "cacheCreationInputTokens": 24923,
+   "webSearchRequests": 0,
+   "costUSD": 0.2405218,
+   "contextWindow": 1000000,
+   "maxOutputTokens": 128000,
+   "thinkingTokens": 1501,
+   "cacheCreationEphemeral5mInputTokens": 0,
+   "cacheCreationEphemeral1hInputTokens": 24923,
+   "canonicalModel": "claude-opus-5-5",
+   "provider": "firstParty",
+   "costBasis": "list"
+  }
+ },
+ "usd": 0.2405218,
+ "data": [
+  {
+   "id": 21,
+   "keep": false,
+   "score": 0,
+   "why": "skip 후보, 이미지 나열뿐이라 검증할 내용 없음"
+  },
+  {
+   "id": 22,
+   "keep": false,
+   "score": 5,
+   "why": "원문은 코팅이 결을 부각한다고만 해 반사 가설 근거 약함"
+  },
+  {
+   "id": 23,
+   "keep": true,
+   "score": 8,
+   "why": "최소치수 원칙의 맹점을 대각선 확인으로 보완해 실용적"
+  },
+  {
+   "id": 24,
+   "keep": true,
+   "score": 8,
+   "why": "건조만으로 못 거르는 우천 누수를 살수 검증으로 보완"
+  },
+  {
+   "id": 25,
+   "keep": false,
+   "score": 6,
+   "why": "원문의 결 조언은 절단면 품질용이고 무늬맞춤은 통상 관행"
+  },
+  {
+   "id": 26,
+   "keep": true,
+   "score": 8,
+   "why": "도장 가능과 흡음 기능의 충돌을 짚어 발주·검수에 유용"
+  },
+  {
+   "id": 27,
+   "keep": false,
+   "score": 5,
+   "why": "주변 마감과 함께 승인하라는 일반론이라 의외성·근거 약함"
+  },
+  {
+   "id": 28,
+   "keep": false,
+   "score": 6,
+   "why": "타카 구멍 기밀은 원문에 이미 명시돼 요약 수준에 그침"
+  },
+  {
+   "id": 29,
+   "keep": true,
+   "score": 8,
+   "why": "물빠짐의 인접 마감 착색 위험을 시편으로 가려 실익 큼"
+  },
+  {
+   "id": 30,
+   "keep": true,
+   "score": 8,
+   "why": "무절 지정과 색 균일성 구분, 색차 견본 승인은 새 행동"
+  }
+ ]
+}

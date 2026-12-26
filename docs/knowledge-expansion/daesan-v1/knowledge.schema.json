@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "대산 현장 판단과 근거 v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "evidence", "insights"],
+  "properties": {
+    "version": {"const": 1},
+    "evidence": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/evidence"}},
+    "insights": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/insight"}}
+  },
+  "definitions": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+    "evidence": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id","source","sha256","lines","excerpt","stage","subject","scope","unknown"],
+      "properties": {
+        "id": {"$ref":"#/definitions/id"},
+        "source": {"type":"string","pattern":"^(call:[a-f0-9]{8}|blog:[0-9]{12})$"},
+        "sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "lines": {"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"integer","minimum":1}},
+        "excerpt": {"$ref":"#/definitions/text"},
+        "stage": {"enum":["문의","안내","재확인","요청","약속","관찰보고","과거기록"]},
+        "subject": {"$ref":"#/definitions/text"},
+        "scope": {"$ref":"#/definitions/text"},
+        "unknown": {"$ref":"#/definitions/text"}
+      }
+    },
+    "link": {
+      "type":"object","additionalProperties":false,
+      "required":["evidence","role","reason"],
+      "properties":{
+        "evidence":{"$ref":"#/definitions/id"},
+        "role":{"enum":["직접근거","조건보완","반례","상충","비교"]},
+        "reason":{"$ref":"#/definitions/text"}
+      }
+    },
+    "insight": {
+      "type":"object","additionalProperties":false,
+      "required":["id","products","topics","question","confusion","condition","decision","action","boundary","links","novelty","status"],
+      "properties":{
+        "id":{"$ref":"#/definitions/id"},
+        "products":{"type":"array","minItems":1,"uniqueItems":true,"items":{"$ref":"#/definitions/text"}},
+        "topics":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","pattern":"^E(0[1-9]|1[0-2])$"}},
+        "question":{"$ref":"#/definitions/text"},
+        "confusion":{"type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":{"$ref":"#/definitions/text"}},
+        "condition":{"$ref":"#/definitions/text"},
+        "decision":{"$ref":"#/definitions/text"},
+        "action":{"$ref":"#/definitions/text"},
+        "boundary":{"$ref":"#/definitions/text"},
+        "links":{"type":"array","minItems":1,"items":{"$ref":"#/definitions/link"},"contains":{"type":"object","required":["role"],"properties":{"role":{"const":"직접근거"}}}},
+        "novelty":{"$ref":"#/definitions/text"},
+        "status":{"enum":["후보","보류","근거검토완료"]},
+        "review":{"type":"object","additionalProperties":false,"required":["digest","counterclaim","verdict","comparison"],
+          "properties":{"digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"counterclaim":{"$ref":"#/definitions/text"},"verdict":{"$ref":"#/definitions/text"},"comparison":{"$ref":"#/definitions/text"}}}
+      },
+      "if":{"properties":{"status":{"const":"근거검토완료"}}},
+      "then":{"properties":{"review":true},"required":["review"]}
+    }
+  }
+}

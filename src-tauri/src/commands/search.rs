@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use walkdir::WalkDir;
+mod index;
 
 use crate::commands::vectorstore;
 use crate::panic_guard::run_guarded_async;
@@ -13,14 +14,8 @@ const DEFAULT_RESULTS: usize = 20;
 const MAX_RESULTS: usize = 50;
 const RRF_K: f64 = 60.0;
 const FILENAME_EXACT_BONUS: f64 = 200.0;
-const PHRASE_IN_TITLE_BONUS: f64 = 50.0;
-const PHRASE_IN_CONTENT_PER_OCC: f64 = 20.0;
-const MAX_PHRASE_OCC_COUNTED: usize = 10;
-const TITLE_TOKEN_WEIGHT: f64 = 5.0;
-const CONTENT_TOKEN_WEIGHT: f64 = 1.0;
 const SNIPPET_CONTEXT: usize = 80;
 const SEARCH_EMBEDDING_TIMEOUT_SECS: u64 = 8;
-const MAX_SEARCH_FILES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +37,14 @@ pub struct ProjectSearchResult {
     pub images: Vec<SearchImageRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,7 @@ pub async fn search_project(
     include_content: Option<bool>,
     query_embedding: Option<Vec<f32>>,
     embedding_config: Option<SearchEmbeddingConfig>,
+    as_of: Option<String>,
 ) -> Result<ProjectSearchResponse, String> {
     run_guarded_async("search_project", async move {
         let query_embedding =
@@ -88,6 +92,7 @@ pub async fn search_project(
             top_k.unwrap_or(DEFAULT_RESULTS),
             include_content.unwrap_or(false),
             query_embedding,
+            as_of,
         )
         .await
     })
@@ -133,108 +138,41 @@ pub async fn search_project_inner(
     top_k: usize,
     include_content: bool,
     query_embedding: Option<Vec<f32>>,
+    as_of: Option<String>,
 ) -> Result<ProjectSearchResponse, String> {
     if query.trim().is_empty() {
         return Err("query is required".to_string());
     }
     let limit = top_k.clamp(1, MAX_RESULTS);
-    let tokens = tokenize_query(&query);
-    let effective_tokens = if tokens.is_empty() {
-        vec![query.trim().to_lowercase()]
-    } else {
-        tokens
+    let mut vectors = match query_embedding.filter(|v| !v.is_empty()) {
+        Some(embedding) => search_by_embedding(&project_path, embedding, limit.max(10))
+            .await
+            .unwrap_or_else(|_| {
+                eprintln!("[Search] vector search failed; using keyword results");
+                vec![]
+            }),
+        None => vec![],
     };
-    let query_phrase = trim_query_punctuation(&query.to_lowercase());
-    let mut results = Vec::new();
-    let mut page_paths_by_stem = BTreeMap::new();
-
-    let wiki_root = Path::new(&project_path).join("wiki");
-    if wiki_root.exists() {
-        let mut searched_files = 0usize;
-        for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || entry.path().extension().and_then(|s| s.to_str()) != Some("md")
-            {
-                continue;
-            }
-            searched_files += 1;
-            if searched_files > MAX_SEARCH_FILES {
-                eprintln!(
-                    "[Search] stopped scanning wiki after {MAX_SEARCH_FILES} markdown files in {project_path}"
-                );
-                break;
-            }
-            let content = match fs::read_to_string(entry.path()) {
-                Ok(content) => content,
-                Err(_) => continue,
-            };
-            if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                let previous = page_paths_by_stem.insert(
-                    stem.to_string(),
-                    relative_to_project(&project_path, entry.path()),
-                );
-                if let Some(previous) = previous {
-                    eprintln!(
-                        "[Search] duplicate wiki page stem '{stem}': '{previous}' and '{}' share one vector page_id",
-                        relative_to_project(&project_path, entry.path())
-                    );
-                }
-            }
-            if let Some(hit) = score_file(
-                &project_path,
-                entry.path(),
-                &content,
-                &effective_tokens,
-                &query_phrase,
-                &query,
-                include_content,
-            ) {
-                results.push(hit);
-            }
-        }
-    }
-
-    let mut token_sorted = (0..results.len()).collect::<Vec<_>>();
-    token_sorted.sort_by(|a, b| {
-        results[*b]
-            .score
-            .partial_cmp(&results[*a].score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| results[*a].path.cmp(&results[*b].path))
-    });
-    let mut token_rank = BTreeMap::new();
-    for (idx, result_idx) in token_sorted.iter().enumerate() {
-        let result = &results[*result_idx];
-        token_rank.insert(normalize_path(&result.path), idx + 1);
-    }
-
-    let mut vector_rank: BTreeMap<String, usize> = BTreeMap::new();
-    let mut vector_score: BTreeMap<String, f32> = BTreeMap::new();
-    let mut vector_hits = 0;
-    if let Some(embedding) = query_embedding {
-        if !embedding.is_empty() {
-            match search_by_embedding(&project_path, embedding, limit.max(10)).await {
-                Ok(vector_results) => {
-                    vector_hits = vector_results.len();
-                    for (idx, vr) in vector_results.iter().enumerate() {
-                        vector_rank.insert(vr.id.clone(), idx + 1);
-                        vector_score.insert(vr.id.clone(), vr.score);
-                    }
-                    materialize_vector_only_results(
-                        &vector_results,
-                        &page_paths_by_stem,
-                        &project_path,
-                        &mut results,
-                        include_content,
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[Search] vector search failed; falling back to keyword results: {err}"
-                    );
-                }
-            }
-        }
+    let (mut results, token_rank, vectors) = tokio::task::spawn_blocking(move || {
+        let (results, ranks) = index::search_fts(
+            &project_path,
+            &query,
+            limit,
+            include_content,
+            as_of.as_deref(),
+            &mut vectors,
+        )
+        .map_err(|e| format!("Search index error: {e}"))?;
+        Ok::<_, String>((results, ranks, vectors))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let vector_hits = vectors.len();
+    let mut vector_rank = BTreeMap::new();
+    let mut vector_score = BTreeMap::new();
+    for (idx, vr) in vectors.iter().enumerate() {
+        vector_rank.insert(vr.id.clone(), idx + 1);
+        vector_score.insert(vr.id.clone(), vr.score);
     }
 
     if vector_hits == 0 {
@@ -278,8 +216,15 @@ fn apply_rrf_scores(
     vector_score: &BTreeMap<String, f32>,
 ) {
     for result in results {
-        let token = token_rank.get(&normalize_path(&result.path)).copied();
-        let vector = vector_rank.get(&file_stem(&result.path)).copied();
+        let rel = normalize_path(&result.path);
+        let stem = file_stem(&result.path);
+        let token = token_rank.get(&rel).copied();
+        // Prefer canonical project-relative path key; fall back to legacy stem key
+        // only when no canonical entry exists.
+        let vector = vector_rank
+            .get(&rel)
+            .or_else(|| vector_rank.get(&stem))
+            .copied();
         let mut rrf = 0.0;
         if let Some(rank) = token {
             rrf += 1.0 / (RRF_K + rank as f64);
@@ -287,7 +232,11 @@ fn apply_rrf_scores(
         if let Some(rank) = vector {
             rrf += 1.0 / (RRF_K + rank as f64);
         }
-        if let Some(score) = vector_score.get(&file_stem(&result.path)).copied() {
+        if let Some(score) = vector_score
+            .get(&rel)
+            .or_else(|| vector_score.get(&stem))
+            .copied()
+        {
             result.vector_score = Some(score);
         }
         result.score = rrf;
@@ -364,44 +313,6 @@ async fn search_by_embedding(
     Ok(ranked)
 }
 
-fn materialize_vector_only_results(
-    vector_results: &[PageVectorResult],
-    page_paths_by_stem: &BTreeMap<String, String>,
-    project_path: &str,
-    results: &mut Vec<ProjectSearchResult>,
-    include_content: bool,
-) {
-    let mut known: BTreeSet<String> = results.iter().map(|r| file_stem(&r.path)).collect();
-    for vr in vector_results {
-        if known.contains(&vr.id) {
-            continue;
-        }
-        if let Some(rel) = page_paths_by_stem.get(&vr.id) {
-            let path = Path::new(project_path).join(rel);
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let file_name = Path::new(&rel)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let title = extract_title(&content, file_name);
-            let snippet = build_vector_snippet(vr);
-            results.push(ProjectSearchResult {
-                path: rel.clone(),
-                title,
-                snippet,
-                title_match: false,
-                score: 0.0,
-                vector_score: Some(vr.score),
-                images: extract_image_refs(&content),
-                content: include_content.then_some(content),
-            });
-            known.insert(vr.id.clone());
-        }
-    }
-}
-
 fn build_vector_snippet(result: &PageVectorResult) -> String {
     let mut text = result.chunk_text.trim().replace('\n', " ");
     if text.is_empty() {
@@ -419,70 +330,63 @@ fn build_vector_snippet(result: &PageVectorResult) -> String {
     }
 }
 
-fn score_file(
-    project_path: &str,
-    path: &Path,
-    content: &str,
-    tokens: &[String],
-    query_phrase: &str,
-    query: &str,
-    include_content: bool,
-) -> Option<ProjectSearchResult> {
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let title = extract_title(content, file_name);
-    let title_text = format!("{title} {file_name}");
-    let title_lower = title_text.to_lowercase();
-    let content_lower = content.to_lowercase();
-    let stem = file_name.trim_end_matches(".md").to_lowercase();
+const KOREAN_PARTICLES: &[&str] = &[
+    "에서는",
+    "에서도",
+    "에서의",
+    "으로는",
+    "으로도",
+    "에게서",
+    "한테서",
+    "부터는",
+    "까지는",
+    "보다는",
+    "처럼은",
+    "이라고는",
+    "이라고",
+    "인가요",
+    "입니까",
+    "에서",
+    "에게",
+    "한테",
+    "으로",
+    "까지",
+    "부터",
+    "보다",
+    "처럼",
+    "같이",
+    "하고",
+    "이나",
+    "이며",
+    "인가",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+];
 
-    let filename_exact = !query_phrase.is_empty() && stem == query_phrase;
-    let title_has_phrase = !query_phrase.is_empty() && title_lower.contains(query_phrase);
-    let content_phrase_occ =
-        count_occurrences(&content_lower, query_phrase).min(MAX_PHRASE_OCC_COUNTED);
-    let title_token_score = token_match_score(&title_text, tokens);
-    let content_token_score = token_match_score(content, tokens);
+fn is_hangul(c: char) -> bool {
+    ('\u{ac00}'..='\u{d7af}').contains(&c)
+}
 
-    if !filename_exact
-        && !title_has_phrase
-        && content_phrase_occ == 0
-        && title_token_score == 0
-        && content_token_score == 0
-    {
-        return None;
+fn strip_korean_particle(token: &str) -> String {
+    for suffix in KOREAN_PARTICLES {
+        if let Some(stem) = token.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 && stem.chars().any(is_hangul) {
+                return stem.to_string();
+            }
+        }
     }
-
-    let score = (if filename_exact {
-        FILENAME_EXACT_BONUS
-    } else {
-        0.0
-    }) + (if title_has_phrase {
-        PHRASE_IN_TITLE_BONUS
-    } else {
-        0.0
-    }) + content_phrase_occ as f64 * PHRASE_IN_CONTENT_PER_OCC
-        + title_token_score as f64 * TITLE_TOKEN_WEIGHT
-        + content_token_score as f64 * CONTENT_TOKEN_WEIGHT;
-
-    let snippet_anchor = if content_phrase_occ > 0 {
-        query_phrase.to_string()
-    } else {
-        tokens
-            .iter()
-            .find(|token| content_lower.contains(token.as_str()))
-            .cloned()
-            .unwrap_or_else(|| query.to_string())
-    };
-
-    Some(ProjectSearchResult {
-        path: relative_to_project(project_path, path),
-        title,
-        snippet: build_snippet(content, &snippet_anchor),
-        title_match: title_token_score > 0 || title_has_phrase,
-        score,
-        vector_score: None,
-        images: extract_image_refs(content),
-        content: include_content.then_some(content.to_string()),
-    })
+    token.to_string()
 }
 
 pub fn tokenize_query(query: &str) -> Vec<String> {
@@ -497,8 +401,10 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for token in raw {
         let chars = token.chars().collect::<Vec<_>>();
-        let has_cjk = chars.iter().any(|c| ('\u{3400}'..='\u{9fff}').contains(c));
-        if has_cjk && chars.len() > 2 {
+        let has_han = chars.iter().any(|c| ('\u{3400}'..='\u{9fff}').contains(c));
+        let has_hangul = chars.iter().any(|&c| is_hangul(c));
+
+        if has_han && chars.len() > 2 {
             for pair in chars.windows(2) {
                 out.push(pair.iter().collect());
             }
@@ -509,6 +415,24 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
                 }
             }
             out.push(token);
+        } else if has_hangul {
+            let stem = strip_korean_particle(&token);
+            if is_stop_word(&stem) {
+                continue;
+            }
+            let stem_chars = stem.chars().collect::<Vec<_>>();
+            out.push(stem.clone());
+            if stem != token {
+                out.push(token);
+            }
+            if stem_chars.len() >= 3 {
+                for pair in stem_chars.windows(2) {
+                    let bigram: String = pair.iter().collect();
+                    if !is_stop_word(&bigram) {
+                        out.push(bigram);
+                    }
+                }
+            }
         } else {
             out.push(token);
         }
@@ -586,6 +510,30 @@ fn is_stop_word(token: &str) -> bool {
             | "that"
             | "these"
             | "those"
+            | "무엇"
+            | "어떻게"
+            | "어떤"
+            | "어디"
+            | "언제"
+            | "얼마"
+            | "인가"
+            | "인가요"
+            | "있나요"
+            | "입니까"
+            | "하는"
+            | "되는"
+            | "대한"
+            | "관한"
+            | "통해"
+            | "위해"
+            | "경우"
+            | "때문"
+            | "정도"
+            | "그리고"
+            | "하지만"
+            | "그러나"
+            | "또는"
+            | "곳인가"
     )
 }
 
@@ -599,13 +547,6 @@ fn token_match_score(text: &str, tokens: &[String]) -> usize {
         .iter()
         .filter(|token| lower.contains(token.as_str()))
         .count()
-}
-
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    haystack.match_indices(needle).count()
 }
 
 pub fn extract_title(content: &str, file_name: &str) -> String {
@@ -1001,13 +942,6 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-fn relative_to_project(project_path: &str, path: &Path) -> String {
-    let root = Path::new(project_path);
-    path.strip_prefix(root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
-}
-
 fn file_stem(path: &str) -> String {
     Path::new(path)
         .file_stem()
@@ -1025,7 +959,8 @@ mod tests {
     fn tmp_project() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("llm-wiki-search-test-{id}"));
+        let path =
+            std::env::temp_dir().join(format!("llm-wiki-search-test-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("wiki/concepts")).unwrap();
         path
@@ -1047,6 +982,10 @@ mod tests {
             vector_score: None,
             images: vec![],
             content: None,
+            valid_from: None,
+            valid_to: None,
+            updated_at: None,
+            supersedes: None,
         }
     }
 
@@ -1288,25 +1227,21 @@ mod tests {
             "wiki/custom/deep-page.md",
             "---\ntitle: Deep Page\n---\n\n# Deep Page\n\nThe literal query is absent here.",
         );
-        let vector_results = vec![PageVectorResult {
+        let mut vector_results = vec![PageVectorResult {
             id: "deep-page".to_string(),
             score: 0.91,
             chunk_text: "A semantic chunk explains the actual reason for retrieval.".to_string(),
             heading_path: "Section > Detail".to_string(),
         }];
-        let mut results = Vec::new();
-        let pages = BTreeMap::from([(
-            "deep-page".to_string(),
-            "wiki/custom/deep-page.md".to_string(),
-        )]);
-
-        materialize_vector_only_results(
-            &vector_results,
-            &pages,
+        let (results, _) = index::search_fts(
             &root.to_string_lossy(),
-            &mut results,
+            "unrelated",
+            10,
             false,
-        );
+            None,
+            &mut vector_results,
+        )
+        .unwrap();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "wiki/custom/deep-page.md");
@@ -1349,6 +1284,7 @@ mod tests {
             20,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1374,6 +1310,7 @@ mod tests {
             "默会知识".into(),
             20,
             false,
+            None,
             None,
         )
         .await
@@ -1404,11 +1341,446 @@ mod tests {
             20,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
 
         assert_eq!(out.results[0].title, "Phrase");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn conflicting_pages_are_not_ranked_by_frontmatter_date() {
+        let root = tmp_project();
+        write_page(
+            &root,
+            "wiki/entities/a-old.md",
+            "---\ntype: entity\ntitle: 기존 기록\ncreated: 2025-01-01\nupdated: 2025-01-01\n---\n\nA 도매상은 5곳이다.",
+        );
+        write_page(
+            &root,
+            "wiki/queries/z-new.md",
+            "---\ntype: query\ntitle: 최신 기록\ncreated: 2026-07-20\nupdated: 2026-07-20\n---\n\nA 도매상은 4곳이다. 최신 정보다.",
+        );
+
+        let out = search_project_inner(
+            root.to_string_lossy().to_string(),
+            "A 도매상은 몇 곳인가".into(),
+            20,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.results.len(), 2);
+        assert_eq!(out.results[0].path, "wiki/entities/a-old.md");
+        assert_eq!(out.results[1].path, "wiki/queries/z-new.md");
+        assert!(out.results[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("updated: 2025-01-01"));
+        assert!(out.results[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("updated: 2026-07-20"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tokenizes_hangul_bigrams_and_strips_particles() {
+        let tokens = tokenize_query("포켓도어의 수리방법을 어떻게 확인하나요?");
+        assert!(tokens.contains(&"포켓도어".to_string()));
+        assert!(tokens.contains(&"포켓".to_string()));
+        assert!(tokens.contains(&"도어".to_string()));
+        assert!(tokens.contains(&"수리방법".to_string()));
+        assert!(tokens.contains(&"수리".to_string()));
+        assert!(tokens.contains(&"방법".to_string()));
+        assert!(!tokens.contains(&"어떻게".to_string()));
+        assert!(!tokens.contains(&"포".to_string()));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_matches_korean_particle_inflections() {
+        let root = tmp_project();
+        write_page(
+            &root,
+            "wiki/concepts/pocket-door.md",
+            "---\ntitle: 포켓도어 점검 접근\n---\n\n# 포켓도어 점검 접근\n\n포켓도어 레일 수리 시 상부 점검구가 필요하다.",
+        );
+
+        let out = search_project_inner(
+            root.to_string_lossy().to_string(),
+            "포켓도어의 레일을 수리하는 방법".into(),
+            20,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].title, "포켓도어 점검 접근");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn incremental_fts_sync_and_rollback() {
+        let root = tmp_project();
+        let project = root.to_str().unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("search/schema.sql")).unwrap();
+        write_page(&root, "wiki/a.md", "# before");
+        write_page(&root, "wiki/b.md", "# unchanged");
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 2);
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 0);
+        write_page(&root, "wiki/a.md", "# after edit");
+        fs::remove_file(root.join("wiki/b.md")).unwrap();
+        fs::write(root.join("wiki/bad.md"), [0xff]).unwrap();
+        assert!(index::sync_fts_index(&mut db, project).is_err());
+        let hits = |q: &str, db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT count(*) FROM docs_fts WHERE docs_fts MATCH ?",
+                [q],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits("before OR unchanged", &db), 2);
+        fs::remove_file(root.join("wiki/bad.md")).unwrap();
+        assert_eq!(index::sync_fts_index(&mut db, project).unwrap(), 1);
+        assert_eq!(hits("before OR unchanged", &db), 0);
+        assert_eq!(hits("after", &db), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fts_handles_literals_duplicate_stems_and_rebuild() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(&root, "wiki/a/same.md", "# 포켓도어의 레일");
+        write_page(&root, "wiki/b/same.md", "# 포켓도어를 확인");
+        let mut vectors = vec![PageVectorResult {
+            id: "same".into(),
+            score: 0.9,
+            chunk_text: "ambiguous".into(),
+            heading_path: String::new(),
+        }];
+        let (results, ranks) =
+            index::search_fts(&project, "포켓도어", 1, false, None, &mut vectors).unwrap();
+        assert_eq!(ranks.len(), 2);
+        assert!(vectors.is_empty());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].content.is_none());
+        fs::remove_file(root.join(".llm-wiki/search-fts.sqlite")).unwrap();
+        let out = search_project_inner(
+            project.clone(),
+            "\"포켓도어\" OR (NOT *".into(),
+            10,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.results.len(), 2);
+        assert!(out.results[0].content.is_some());
+        let out = search_project_inner(project, "*()".into(), 10, false, None, None)
+            .await
+            .unwrap();
+        assert!(out.results.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rrf_prefers_canonical_rel_path_over_legacy_stem() {
+        let mut results = vec![
+            result("wiki/doors/spec.md"),
+            result("wiki/gypsum/spec.md"),
+        ];
+        let token_rank = BTreeMap::from([
+            ("wiki/doors/spec.md".to_string(), 1),
+            ("wiki/gypsum/spec.md".to_string(), 2),
+        ]);
+        let vector_rank = BTreeMap::from([
+            ("wiki/gypsum/spec.md".to_string(), 1),
+            ("wiki/doors/spec.md".to_string(), 3),
+        ]);
+        let vector_score = BTreeMap::from([
+            ("wiki/gypsum/spec.md".to_string(), 0.96),
+            ("wiki/doors/spec.md".to_string(), 0.40),
+        ]);
+
+        apply_rrf_scores(&mut results, &token_rank, &vector_rank, &vector_score);
+        assert_eq!(results[0].vector_score, Some(0.40));
+        assert_eq!(results[1].vector_score, Some(0.96));
+    }
+
+    #[test]
+    fn duplicate_stems_with_canonical_vector_ids_resolve_independently() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(&root, "wiki/doors/spec.md", "# 도어 규격\n\nABS 도어 규격");
+        write_page(&root, "wiki/gypsum/spec.md", "# 석고보드 규격\n\n방화 석고보드 규격");
+        let mut vectors = vec![
+            PageVectorResult {
+                id: "wiki/gypsum/spec.md".into(),
+                score: 0.94,
+                chunk_text: "방화 석고보드 12.5mm 규격".into(),
+                heading_path: "규격".into(),
+            },
+            PageVectorResult {
+                id: "spec".into(),
+                score: 0.50,
+                chunk_text: "ambiguous legacy stem".into(),
+                heading_path: String::new(),
+            },
+        ];
+        let (results, _) =
+            index::search_fts(&project, "없는단어", 10, false, None, &mut vectors).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].id, "wiki/gypsum/spec.md");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, "wiki/gypsum/spec.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bitemporal_as_of_distinguishes_old_and_new_prices() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-2025.md",
+            "---\ntitle: 2025 석고보드 단가표\nvalid_from: 2025-01-01\nvalid_to: 2025-12-31\nupdated_at: 2025-01-10\n---\n\n일반 석고보드 9.5mm 단가는 3,900원이다.",
+        );
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-2026.md",
+            "---\ntitle: 2026 석고보드 단가표\nvalid_from: 2026-01-01\nupdated_at: 2026-01-05\nsupersedes: wiki/pricing/gypsum-2025.md\n---\n\n일반 석고보드 9.5mm 단가는 4,400원이다.",
+        );
+
+        let current = search_project_inner(
+            project.clone(),
+            "석고보드 단가".into(),
+            10,
+            false,
+            None,
+            Some("2026-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(current.results.len(), 1);
+        assert_eq!(current.results[0].path, "wiki/pricing/gypsum-2026.md");
+        assert_eq!(
+            current.results[0].supersedes.as_deref(),
+            Some("wiki/pricing/gypsum-2025.md")
+        );
+
+        let past = search_project_inner(
+            project,
+            "석고보드 단가".into(),
+            10,
+            false,
+            None,
+            Some("2025-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(past.results.len(), 1);
+        assert_eq!(past.results[0].path, "wiki/pricing/gypsum-2025.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bitemporal_rejects_inverted_validity_and_handles_cyclic_supersedes() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/rules/inverted.md",
+            "---\ntitle: 잘못된 유효기간\nvalid_from: 2026-12-01\nvalid_to: 2026-01-01\n---\n\n시공 기준 역전 테스트",
+        );
+        write_page(
+            &root,
+            "wiki/rules/cycle-a.md",
+            "---\ntitle: 순환 A\nvalid_from: 2026-01-01\nsupersedes: wiki/rules/cycle-b.md\n---\n\n시공 기준 순환 A",
+        );
+        write_page(
+            &root,
+            "wiki/rules/cycle-b.md",
+            "---\ntitle: 순환 B\nvalid_from: 2026-01-01\nsupersedes: wiki/rules/cycle-a.md\n---\n\n시공 기준 순환 B",
+        );
+
+        let out = search_project_inner(
+            project,
+            "시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("2026-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert!(!out.results.iter().any(|r| r.path == "wiki/rules/inverted.md"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrades_legacy_p0_fts_db_without_supersedes_column_in_place() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-old.md",
+            "---\ntitle: 구단가\nvalid_from: 2024-01-01\nvalid_to: 2024-12-31\n---\n\n석고보드 구단가 3,500원",
+        );
+        write_page(
+            &root,
+            "wiki/pricing/gypsum-new.md",
+            "---\ntitle: 신단가\nvalid_from: 2025-01-01\nsupersedes: wiki/pricing/gypsum-old.md\n---\n\n석고보드 신단가 4,200원",
+        );
+
+        let db_dir = root.join(".llm-wiki");
+        fs::create_dir_all(&db_dir).unwrap();
+        {
+            let db = rusqlite::Connection::open(db_dir.join("search-fts.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE docs (
+                    rel_path TEXT PRIMARY KEY,
+                    stem TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    page_type TEXT NOT NULL DEFAULT '',
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    valid_from TEXT,
+                    valid_to TEXT,
+                    updated_at TEXT,
+                    body TEXT NOT NULL,
+                    terms_2gram TEXT NOT NULL
+                );
+                CREATE INDEX idx_docs_stem ON docs(stem);
+                CREATE INDEX idx_docs_snapshot ON docs(rel_path, mtime_ns, size_bytes);
+                CREATE VIRTUAL TABLE docs_fts USING fts5(
+                    rel_path UNINDEXED, title, body, terms_2gram,
+                    content='docs', content_rowid='rowid',
+                    tokenize='unicode61 remove_diacritics 2'
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO docs(rel_path,stem,title,page_type,mtime_ns,size_bytes,content_hash,body,terms_2gram)
+                 VALUES('wiki/pricing/gypsum-old.md','gypsum-old','구단가','',1,10,'h','old','old')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let out = search_project_inner(
+            project,
+            "석고보드".into(),
+            10,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].path, "wiki/pricing/gypsum-new.md");
+        assert_eq!(
+            out.results[0].supersedes.as_deref(),
+            Some("wiki/pricing/gypsum-old.md")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_search_without_as_of_excludes_expired_and_superseded_docs() {
+        let root = tmp_project();
+        let project = root.to_string_lossy().into_owned();
+        write_page(
+            &root,
+            "wiki/spec/expired.md",
+            "---\ntitle: 만료 기준\nvalid_from: 2019-01-01\nvalid_to: 2020-12-31\n---\n\n방수석고 시공 기준 구버전",
+        );
+        write_page(
+            &root,
+            "wiki/spec/superseded.md",
+            "---\ntitle: 대체된 기준\nvalid_from: 2021-01-01\n---\n\n방수석고 시공 기준 중간버전",
+        );
+        write_page(
+            &root,
+            "wiki/spec/active.md",
+            "---\ntitle: 현행 기준\nvalid_from: 2022-01-01\nsupersedes: wiki/spec/superseded.md\n---\n\n방수석고 시공 기준 최신",
+        );
+
+        let default_out = search_project_inner(
+            project.clone(),
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(default_out.results.len(), 1);
+        assert_eq!(default_out.results[0].path, "wiki/spec/active.md");
+
+        let past_out = search_project_inner(
+            project.clone(),
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("2020-06-01".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(past_out.results.len(), 1);
+        assert_eq!(past_out.results[0].path, "wiki/spec/expired.md");
+
+        let all_out = search_project_inner(
+            project,
+            "방수석고 시공 기준".into(),
+            10,
+            false,
+            None,
+            Some("all".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_out.results.len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "local 10000-page latency measurement"]
+    fn fts_latency() {
+        let root = tmp_project();
+        for i in 0..10000 {
+            let body = if i % 100 == 0 {
+                "포켓도어를 수리"
+            } else {
+                "합판과 목재"
+            };
+            write_page(&root, &format!("wiki/concepts/p{i}.md"), body);
+        }
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            let (_, ranks) =
+                index::search_fts(root.to_str().unwrap(), "포켓도어의", 20, false, None, &mut vec![])
+                    .unwrap();
+            assert_eq!(ranks.len(), 100);
+            eprintln!("FTS sync + search {:?}", start.elapsed());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -98,6 +98,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           query: { type: "string", description: "Search query." },
           top_k: { type: "number", description: "Maximum results. The local API clamps to its configured maximum." },
           include_content: { type: "boolean", description: "Include full page content in results when supported by the API." },
+          as_of: { type: "string", description: "Optional ISO date (YYYY-MM-DD) for point-in-time bi-temporal search. Omit for current valid knowledge." },
         },
         required: ["query"],
         additionalProperties: false,
@@ -176,6 +177,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const search = await client.search(projectId(args), query, {
           topK: numberArg(args.top_k),
           includeContent: boolArg(args.include_content, false),
+          asOf: optionalStringArg(args.as_of),
         })
         return textResult(formatSearchResults(query, search))
       }
@@ -295,6 +297,12 @@ function formatSearchResults(query: string, search: { results: ApiSearchResult[]
     lines.push(`## ${index + 1}. ${result.title}`)
     lines.push(`Path: ${result.path}`)
     lines.push(`Score: ${result.score.toFixed(6)}${typeof result.vectorScore === "number" ? ` | Vector score: ${result.vectorScore.toFixed(6)}` : ""}`)
+    const temporal = [
+      result.validFrom || result.validTo ? `Valid: ${result.validFrom ?? "*"}..${result.validTo ?? "*"}` : null,
+      result.updatedAt ? `Updated: ${result.updatedAt}` : null,
+      result.supersedes ? `Supersedes: ${result.supersedes}` : null,
+    ].filter(Boolean)
+    if (temporal.length > 0) lines.push(temporal.join(" | "))
     if (result.snippet) lines.push(`Snippet: ${result.snippet}`)
     if (result.images && result.images.length > 0) {
       lines.push(`Images: ${result.images.map((image) => image.url).join(", ")}`)
